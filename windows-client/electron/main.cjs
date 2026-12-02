@@ -200,7 +200,9 @@ async function runWebDav(action) {
       ok: false,
       message: error.message,
       status: error.status || 0,
-      retryAfterMs: error.retryAfterMs || 0
+      retryAfterMs: error.retryAfterMs || 0,
+      rateLimited: Boolean(error.rateLimited),
+      trafficRateExhausted: Boolean(error.trafficRateExhausted)
     };
   }
 }

@@ -10,6 +10,7 @@ import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
+import okhttp3.Response
 import java.net.URI
 import java.net.URL
 import java.net.URLDecoder
@@ -119,16 +120,7 @@ class WebDavClient(
             .build()
         client.newCall(request).execute().use { response ->
             if (!response.isSuccessful) {
-                val message = if (response.code == 403) {
-                    "WebDAV 上传失败：HTTP 403。请检查应用密码及目录写入权限。"
-                } else {
-                    "WebDAV 上传失败：HTTP ${response.code}"
-                }
-                throw WebDavHttpException(
-                    response.code,
-                    message,
-                    response.header("Retry-After")?.toLongOrNull(),
-                )
+                throw responseException(response, "WebDAV 上传失败")
             }
         }
     }
@@ -145,11 +137,7 @@ class WebDavClient(
             .build()
         client.newCall(request).execute().use { response ->
             if (!response.isSuccessful) {
-                throw WebDavHttpException(
-                    response.code,
-                    "WebDAV 文件上传失败：HTTP ${response.code}",
-                    response.header("Retry-After")?.toLongOrNull(),
-                )
+                throw responseException(response, "WebDAV 文件上传失败")
             }
         }
     }
@@ -163,6 +151,7 @@ class WebDavClient(
         val failedNames = linkedSetOf<String>()
         var uploadedCount = 0
         var rateLimited = false
+        var rateLimitError: WebDavHttpException? = null
         files.forEach { (name, content) ->
             if (rateLimited) {
                 failedNames += name
@@ -173,8 +162,9 @@ class WebDavClient(
                 uploadedCount++
             } catch (error: Throwable) {
                 failedNames += name
-                if (error is WebDavHttpException && error.code in setOf(429, 503)) {
+                if (error is WebDavHttpException && error.isRateLimited) {
                     rateLimited = true
+                    rateLimitError = error
                 }
             }
             if (requestSpacingMillis > 0) delay(requestSpacingMillis)
@@ -189,6 +179,7 @@ class WebDavClient(
             uploadedCount = uploadedCount,
             failedNames = failedNames,
             remoteFiles = refreshedFiles.associateBy { it.name },
+            rateLimitError = rateLimitError,
         )
     }
 
@@ -196,16 +187,7 @@ class WebDavClient(
         val request = authenticatedRequest(url).get().build()
         client.newCall(request).execute().use { response ->
             if (!response.isSuccessful) {
-                val message = if (response.code == 403) {
-                    "WebDAV 下载失败：HTTP 403。请检查应用密码及目录读取权限。"
-                } else {
-                    "WebDAV 下载失败：HTTP ${response.code}"
-                }
-                throw WebDavHttpException(
-                    response.code,
-                    message,
-                    response.header("Retry-After")?.toLongOrNull(),
-                )
+                throw responseException(response, "WebDAV 下载失败")
             }
             response.body?.string() ?: error("WebDAV 下载内容为空")
         }
@@ -215,11 +197,7 @@ class WebDavClient(
         val request = authenticatedRequest(url).get().build()
         client.newCall(request).execute().use { response ->
             if (!response.isSuccessful) {
-                throw WebDavHttpException(
-                    response.code,
-                    "WebDAV 文件下载失败：HTTP ${response.code}",
-                    response.header("Retry-After")?.toLongOrNull(),
-                )
+                throw responseException(response, "WebDAV 文件下载失败")
             }
             response.body?.bytes() ?: throw IllegalStateException("WebDAV 文件内容为空")
         }
@@ -229,11 +207,7 @@ class WebDavClient(
         val request = authenticatedRequest(url).delete().build()
         client.newCall(request).execute().use { response ->
             if (!response.isSuccessful && response.code != 404) {
-                throw WebDavHttpException(
-                    response.code,
-                    "WebDAV 删除失败：HTTP ${response.code}",
-                    response.header("Retry-After")?.toLongOrNull(),
-                )
+                throw responseException(response, "WebDAV 删除失败")
             }
         }
     }
@@ -244,6 +218,7 @@ class WebDavClient(
         val contents = linkedMapOf<String, String>()
         val failedNames = linkedSetOf<String>()
         var rateLimited = false
+        var rateLimitError: WebDavHttpException? = null
         files.forEach { file ->
             if (rateLimited) {
                 failedNames += file.name
@@ -253,13 +228,14 @@ class WebDavClient(
                 contents[file.name] = downloadFrom(file.url)
             } catch (error: Throwable) {
                 failedNames += file.name
-                if (error is WebDavHttpException && error.code in setOf(429, 503)) {
+                if (error is WebDavHttpException && error.isRateLimited) {
                     rateLimited = true
+                    rateLimitError = error
                 }
             }
             if (requestSpacingMillis > 0) delay(requestSpacingMillis)
         }
-        WebDavBatchDownloadResult(contents, failedNames)
+        WebDavBatchDownloadResult(contents, failedNames, rateLimitError)
     }
 
     suspend fun listMarkdownFiles(): List<WebDavRemoteFile> = withContext(Dispatchers.IO) {
@@ -363,8 +339,9 @@ class WebDavClient(
             if (current.code == 400 || current.code == 404) return emptyList()
             throw WebDavHttpException(
                 current.code,
-                directoryErrorMessage(current.code),
+                directoryErrorMessage(current.code, current.trafficRateExhausted),
                 current.retryAfterSeconds,
+                current.trafficRateExhausted,
             )
         }
         while (true) {
@@ -381,8 +358,13 @@ class WebDavClient(
             require(current.successful) {
                 throw WebDavHttpException(
                     current.code,
-                    "WebDAV 分页读取失败：HTTP ${current.code}",
+                    if (current.trafficRateExhausted) {
+                        TRAFFIC_RATE_MESSAGE
+                    } else {
+                        "WebDAV 分页读取失败：HTTP ${current.code}"
+                    },
                     current.retryAfterSeconds,
+                    current.trafficRateExhausted,
                 )
             }
         }
@@ -402,14 +384,15 @@ class WebDavClient(
                 createDirectory(directory)
                 propfind(directory).also { retried ->
                     require(retried.successful) {
-                        directoryErrorMessage(retried.code)
+                        directoryErrorMessage(retried.code, retried.trafficRateExhausted)
                     }
                 }
             }
             else -> throw WebDavHttpException(
                 first.code,
-                directoryErrorMessage(first.code),
+                directoryErrorMessage(first.code, first.trafficRateExhausted),
                 first.retryAfterSeconds,
+                first.trafficRateExhausted,
             )
         }
     }
@@ -431,15 +414,17 @@ class WebDavClient(
             .method("PROPFIND", null)
             .build()
         return client.newCall(request).execute().use { response ->
+            val body = response.body?.string().orEmpty()
             DirectoryResponse(
                 successful = response.isSuccessful,
-                body = response.body?.string().orEmpty(),
+                body = body,
                 code = response.code,
                 nextUrl = parseNextLink(
                     response.headers("Link").joinToString(","),
                     directory,
                 ),
                 retryAfterSeconds = response.header("Retry-After")?.toLongOrNull(),
+                trafficRateExhausted = isTrafficRateExhausted(response.code, body),
             )
         }
     }
@@ -450,27 +435,40 @@ class WebDavClient(
             .build()
         client.newCall(request).execute().use { response ->
             if (response.code !in setOf(200, 201, 405)) {
-                val message = when (response.code) {
-                    401, 403 -> "WebDAV 认证失败：HTTP ${response.code}。请检查用户名和应用密码。"
-                    else -> "无法创建 WebDAV 同步文件夹：HTTP ${response.code}"
-                }
-                throw WebDavHttpException(
-                    response.code,
-                    message,
-                    response.header("Retry-After")?.toLongOrNull(),
-                )
+                throw responseException(response, "无法创建 WebDAV 同步文件夹")
             }
         }
     }
 
-    private fun directoryErrorMessage(code: Int): String = when (code) {
-        400 -> "WebDAV 目录读取失败：HTTP 400。请确认地址是网盘的 WebDAV 根地址，例如 https://dav.jianguoyun.com/dav/"
-        401, 403 -> "WebDAV 认证失败：HTTP $code。请检查用户名和应用密码。"
-        404 -> "WebDAV 目录不存在且无法创建：HTTP 404"
-        409 -> "WebDAV 上级目录不存在：HTTP 409"
-        429 -> "WebDAV 请求过于频繁：HTTP 429，请稍后再试"
-        503 -> "WebDAV 服务暂时不可用：HTTP 503。坚果云可能正在限流，请等待后重试"
+    private fun directoryErrorMessage(code: Int, trafficRateExhausted: Boolean): String = when {
+        trafficRateExhausted -> TRAFFIC_RATE_MESSAGE
+        code == 400 -> "WebDAV 目录读取失败：HTTP 400。请确认地址是网盘的 WebDAV 根地址，例如 https://dav.jianguoyun.com/dav/"
+        code in setOf(401, 403) -> "WebDAV 认证失败：HTTP $code。请检查用户名和应用密码。"
+        code == 404 -> "WebDAV 目录不存在且无法创建：HTTP 404"
+        code == 409 -> "WebDAV 上级目录不存在：HTTP 409"
+        code == 429 -> "WebDAV 请求过于频繁：HTTP 429，请稍后再试"
+        code == 503 -> "WebDAV 服务暂时不可用：HTTP 503。坚果云可能正在限流，请等待后重试"
         else -> "WebDAV 目录读取失败：HTTP $code"
+    }
+
+    private fun responseException(
+        response: Response,
+        action: String,
+    ): WebDavHttpException {
+        val body = response.body?.string().orEmpty().take(MAX_ERROR_BODY_LENGTH)
+        val trafficRateExhausted = isTrafficRateExhausted(response.code, body)
+        val message = when {
+            trafficRateExhausted -> "$action：$TRAFFIC_RATE_MESSAGE"
+            response.code in setOf(401, 403) ->
+                "$action：HTTP ${response.code}。请检查用户名、应用密码及目录权限。"
+            else -> "$action：HTTP ${response.code}"
+        }
+        return WebDavHttpException(
+            response.code,
+            message,
+            response.header("Retry-After")?.toLongOrNull(),
+            trafficRateExhausted,
+        )
     }
 
     private fun authenticatedRequest(url: URL): Request.Builder =
@@ -504,6 +502,7 @@ class WebDavClient(
         val linkEntryPattern = Regex("""<\s*([^>]+)\s*>\s*;\s*([^,<]+)""")
         val relPattern = Regex("""rel\s*=\s*"?([^";,]+)""", RegexOption.IGNORE_CASE)
         const val MAX_DIRECTORY_PAGES = 1_000
+        const val MAX_ERROR_BODY_LENGTH = 4_096
 
         fun tagPattern(name: String): Regex = Regex(
             """<(?:[A-Za-z0-9_-]+:)?$name[^>]*>(.*?)</(?:[A-Za-z0-9_-]+:)?$name>""",
@@ -519,6 +518,16 @@ class WebDavClient(
             .replace("&gt;", ">")
             .replace("&quot;", "\"")
             .replace("&apos;", "'")
+
+        fun isTrafficRateExhausted(code: Int, body: String): Boolean =
+            code == 403 &&
+                (
+                    body.contains("TrafficRateExhausted", ignoreCase = true) ||
+                        body.contains(
+                            "downstream traffic rate is exhausted",
+                            ignoreCase = true,
+                        )
+                    )
 
         fun parseNextLink(header: String, currentUrl: URL): URL? {
             if (header.isBlank()) return null
@@ -547,18 +556,24 @@ data class WebDavBatchUploadResult(
     val uploadedCount: Int = 0,
     val failedNames: Set<String> = emptySet(),
     val remoteFiles: Map<String, WebDavRemoteFile> = emptyMap(),
+    val rateLimitError: WebDavHttpException? = null,
 )
 
 data class WebDavBatchDownloadResult(
     val contents: Map<String, String> = emptyMap(),
     val failedNames: Set<String> = emptySet(),
+    val rateLimitError: WebDavHttpException? = null,
 )
 
 class WebDavHttpException(
     val code: Int,
     override val message: String,
     val retryAfterSeconds: Long? = null,
+    val trafficRateExhausted: Boolean = false,
 ) : IllegalStateException(message)
+
+val WebDavHttpException.isRateLimited: Boolean
+    get() = code in setOf(429, 503) || trafficRateExhausted
 
 private data class DirectoryResponse(
     val successful: Boolean,
@@ -566,4 +581,8 @@ private data class DirectoryResponse(
     val code: Int,
     val nextUrl: URL? = null,
     val retryAfterSeconds: Long? = null,
+    val trafficRateExhausted: Boolean = false,
 )
+
+private const val TRAFFIC_RATE_MESSAGE =
+    "坚果云下载流量额度已耗尽（HTTP 403 · TrafficRateExhausted），请等待额度重置或升级账户"

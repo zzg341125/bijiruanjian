@@ -383,6 +383,38 @@ class WebDavClientNetworkTest {
     }
 
     @Test
+    fun trafficQuota403StopsBatchAndIsReportedAsRateLimit() = runBlocking {
+        server.enqueue(
+            MockResponse()
+                .setResponseCode(403)
+                .setBody(
+                    """
+                    <d:error xmlns:d="DAV:" xmlns:s="http://ns.jianguoyun.com">
+                      <s:exception>TrafficRateExhausted</s:exception>
+                      <s:message>The downstream traffic rate is exhausted.</s:message>
+                    </d:error>
+                    """.trimIndent(),
+                ),
+        )
+        val client = WebDavClient(
+            config = WebDavConfig(server.url("/notes").toString(), "user", "pass"),
+            requestSpacingMillis = 0,
+        )
+        val files = listOf(
+            WebDavRemoteFile("note-1.md", client.markdownFileUrl("note-1.md")),
+            WebDavRemoteFile("note-2.md", client.markdownFileUrl("note-2.md")),
+        )
+
+        val result = client.downloadMarkdownFiles(files)
+
+        assertEquals(setOf("note-1.md", "note-2.md"), result.failedNames)
+        assertTrue(result.contents.isEmpty())
+        assertEquals(403, result.rateLimitError?.code)
+        assertEquals(true, result.rateLimitError?.trafficRateExhausted)
+        assertEquals(1, server.requestCount)
+    }
+
+    @Test
     fun deletesRemoteMarkdownFileUsingWebDavDelete() = runBlocking {
         server.enqueue(MockResponse().setResponseCode(204))
         val client = WebDavClient(

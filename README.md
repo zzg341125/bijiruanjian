@@ -36,7 +36,7 @@
 - 导出正文、图片和内置图标合并的单文件 HTML
 - 密码加密的完整备份：记事、文件夹、提醒、图片和附件统一导出为 `.qbak`
 - 直接批量导入 Markdown、纯文本、DOCX、XLSX、PDF 和图片等文件
-- WebDAV 前台每 30 秒自动同步，每篇记事保存为独立的 Markdown 文件
+- WebDAV 前台每 10 分钟自动增量同步，每篇记事保存为独立的 Markdown 文件
 - WebDAV 同步开始时显示“正在同步”，完成后显示“同步成功”或“同步失败”
 - 自动创建「曲阳便签」WebDAV 专用目录，支持批量同步几十个 Markdown 文件
 - Obsidian 式三方同步：本地、远端和上次记录对比，支持冲突与删除传播
@@ -100,7 +100,7 @@ app/build/outputs/apk/debug/app-debug.apk
 
 `windows-client/` 是曲阳便签的 Windows 桌面版，包含便签列表、搜索、文件夹、
 回收站、Markdown 存储、信纸编辑、撤销/重做、7 色文字、图片插入、HTML/JSON 导入导出和设置。
-WebDAV 支持连接测试、手动同步及前台每 30 秒自动双向同步；地址、用户名和密码
+WebDAV 支持连接测试、手动同步及前台每 10 分钟自动双向同步；地址、用户名和密码
 保存在本机设置中，密码按用户要求以明文保存。
 
 本地构建：
@@ -129,8 +129,8 @@ GitHub Release 会同时提供 Android APK、Windows 便携版 EXE 和对应校�
 推送版本标签会触发 `.github/workflows/release.yml`：
 
 ```bash
-git tag v0.11.31
-git push origin v0.11.31
+git tag v0.11.32
+git push origin v0.11.32
 ```
 
 Action 会自动测试、执行 Lint、构建并签名 Release APK、验签、生成 SHA-256，然后创建带 APK 的 GitHub Release。

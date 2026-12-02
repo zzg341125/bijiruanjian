@@ -1,8 +1,9 @@
 const crypto = require("node:crypto");
 
-const USER_AGENT = "QuyangNotes-Windows/0.11.31";
+const USER_AGENT = "QuyangNotes-Windows/0.11.32";
 const SYNC_INTERVAL_MILLIS = 10 * 60_000;
 const REQUEST_SPACING_MILLIS = 250;
+const TRAFFIC_QUOTA_COOLDOWN_MILLIS = 6 * 60 * 60_000;
 const MAX_REMOTE_DIRECTORIES = 100;
 const MAX_REMOTE_FILES = 5_000;
 
@@ -44,22 +45,35 @@ async function request(config, targetUrl, options = {}) {
 async function ensureText(response, action) {
   if (!response.ok && response.status !== 207) {
     const details = (await response.text().catch(() => "")).slice(0, 300);
+    const trafficRateExhausted = response.status === 403 &&
+      /TrafficRateExhausted|downstream traffic rate is exhausted/i.test(details);
+    const rateLimited = [429, 503].includes(response.status) || trafficRateExhausted;
     const retryAfterHeader = response.headers.get("retry-after");
     const retryAfterSeconds = Number(retryAfterHeader);
     const retryAfterDate = Date.parse(retryAfterHeader || "");
-    const defaultCooldown = response.status === 503 ? 10 * 60_000 : 5 * 60_000;
-    const retryAfterMs = Number.isFinite(retryAfterSeconds) && retryAfterSeconds > 0
+    const defaultCooldown = trafficRateExhausted
+      ? TRAFFIC_QUOTA_COOLDOWN_MILLIS
+      : response.status === 503
+        ? 10 * 60_000
+        : 5 * 60_000;
+    const retryAfterMs = trafficRateExhausted
+      ? TRAFFIC_QUOTA_COOLDOWN_MILLIS
+      : Number.isFinite(retryAfterSeconds) && retryAfterSeconds > 0
       ? retryAfterSeconds * 1000
       : Number.isFinite(retryAfterDate)
         ? Math.max(0, retryAfterDate - Date.now())
-        : [429, 503].includes(response.status)
+        : rateLimited
           ? defaultCooldown
           : 0;
     const error = new Error(
-      `${action}失败：HTTP ${response.status}${details ? ` · ${details}` : ""}`
+      trafficRateExhausted
+        ? `${action}失败：坚果云下载流量额度已耗尽（HTTP 403 · TrafficRateExhausted），请等待额度重置或升级账户`
+        : `${action}失败：HTTP ${response.status}${details ? ` · ${details}` : ""}`
     );
     error.status = response.status;
     error.retryAfterMs = retryAfterMs;
+    error.rateLimited = rateLimited;
+    error.trafficRateExhausted = trafficRateExhausted;
     throw error;
   }
   return response;

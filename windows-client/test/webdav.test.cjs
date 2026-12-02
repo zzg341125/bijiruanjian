@@ -164,3 +164,65 @@ test("sync imports Markdown files from the WebDAV root and subdirectories", asyn
     await new Promise((resolve) => server.close(resolve));
   }
 });
+
+test("sync reports Jianguoyun traffic quota exhaustion as a rate limit", async () => {
+  let getCount = 0;
+  let putCount = 0;
+  const server = http.createServer((request, response) => {
+    if (request.method === "MKCOL") {
+      response.writeHead(405).end();
+      return;
+    }
+    if (request.method === "PROPFIND") {
+      response.writeHead(207, { "Content-Type": "application/xml; charset=utf-8" }).end(`
+        <d:multistatus xmlns:d="DAV:">
+          <d:response>
+            <d:href>/notes/</d:href>
+            <d:propstat><d:prop><d:resourcetype><d:collection/></d:resourcetype></d:prop></d:propstat>
+          </d:response>
+          <d:response>
+            <d:href>/notes/cookie.md</d:href>
+            <d:propstat><d:prop>
+              <d:resourcetype/>
+              <d:getcontentlength>1307000</d:getcontentlength>
+            </d:prop></d:propstat>
+          </d:response>
+        </d:multistatus>
+      `);
+      return;
+    }
+    if (request.method === "GET") {
+      getCount++;
+      response.writeHead(403, { "Content-Type": "application/xml; charset=utf-8" }).end(`
+        <d:error xmlns:d="DAV:" xmlns:s="http://ns.jianguoyun.com">
+          <s:exception>TrafficRateExhausted</s:exception>
+          <s:message>The downstream traffic rate is exhausted. The free rate is 9 while you want to consume 1307</s:message>
+        </d:error>
+      `);
+      return;
+    }
+    if (request.method === "PUT") putCount++;
+    response.writeHead(404).end();
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  try {
+    const { port } = server.address();
+    await assert.rejects(
+      () => syncNotes(
+        { fileUrl: `http://127.0.0.1:${port}/notes/`, username: "u", password: "p" },
+        []
+      ),
+      (error) => {
+        assert.equal(error.status, 403);
+        assert.equal(error.rateLimited, true);
+        assert.equal(error.trafficRateExhausted, true);
+        assert.match(error.message, /下载流量额度已耗尽/);
+        return true;
+      }
+    );
+    assert.equal(getCount, 1);
+    assert.equal(putCount, 0);
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+  }
+});

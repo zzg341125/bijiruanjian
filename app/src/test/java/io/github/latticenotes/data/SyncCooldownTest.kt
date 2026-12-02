@@ -28,4 +28,17 @@ class SyncCooldownTest {
 
         assertEquals(600_000L, cooldown.remainingMillis())
     }
+
+    @Test
+    fun exhaustedTrafficQuotaUsesLongerCooldown() {
+        var now = 1_000L
+        val cooldown = SyncCooldown(clock = { now })
+
+        cooldown.block(
+            retryAfterSeconds = null,
+            trafficRateExhausted = true,
+        )
+
+        assertEquals(6 * 60 * 60_000L, cooldown.remainingMillis())
+    }
 }

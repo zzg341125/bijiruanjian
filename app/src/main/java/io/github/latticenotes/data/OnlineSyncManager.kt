@@ -122,6 +122,7 @@ object OnlineSyncManager {
                     .keys
                     .mapNotNull(remoteByName::get)
                 val downloadResult = client.downloadMarkdownFiles(filesToDownload)
+                downloadResult.rateLimitError?.let { throw it }
                 failedRemoteNames += downloadResult.failedNames
                 downloadResult.contents.forEach { (name, content) ->
                     val remote = remoteByName[name] ?: return@forEach
@@ -222,7 +223,10 @@ object OnlineSyncManager {
                         deletedRemoteCount++
                     } else {
                         failedRemoteNames += name
-                        if ((result.exceptionOrNull() as? WebDavHttpException)?.code in setOf(429, 503)) {
+                        if (
+                            (result.exceptionOrNull() as? WebDavHttpException)
+                                ?.isRateLimited == true
+                        ) {
                             break
                         }
                     }
@@ -256,6 +260,7 @@ object OnlineSyncManager {
                     if (name !in failedRemoteNames) uploadCandidates[name] = content
                 }
                 val uploadResult = client.uploadMarkdownFiles(uploadCandidates)
+                uploadResult.rateLimitError?.let { throw it }
                 uploadCandidates.forEach { (name, content) ->
                     if (name !in uploadResult.failedNames) {
                         states[name] = MarkdownSyncState(
@@ -289,13 +294,19 @@ object OnlineSyncManager {
                     }
                 }
             }.getOrElse { error ->
-                if (
-                    error is WebDavHttpException &&
-                    error.code in setOf(429, 503)
-                ) {
-                    cooldown.block(error.retryAfterSeconds)
+                if (error is WebDavHttpException && error.isRateLimited) {
+                    cooldown.block(
+                        error.retryAfterSeconds,
+                        error.trafficRateExhausted,
+                    )
                     val minutes = ceil(cooldown.remainingMillis() / 60_000.0).toInt()
-                    "WebDAV 暂时受限（HTTP ${error.code}）：已暂停自动同步约 $minutes 分钟，请稍后再试。"
+                    if (error.trafficRateExhausted) {
+                        "坚果云下载流量额度已耗尽（HTTP 403 · TrafficRateExhausted）：" +
+                            "请等待额度重置或升级账户。已暂停自动同步约 $minutes 分钟。"
+                    } else {
+                        "WebDAV 暂时受限（HTTP ${error.code}）：已暂停自动同步约 " +
+                            "$minutes 分钟，请稍后再试。"
+                    }
                 } else {
                     "WebDAV 自动同步失败：${error.message ?: "网络错误"}"
                 }
@@ -386,7 +397,7 @@ object OnlineSyncManager {
                         ObsidianSyncAction.NONE -> Unit
                     }
                 } catch (error: Throwable) {
-                    if (error is WebDavHttpException && error.code in setOf(429, 503)) {
+                    if (error is WebDavHttpException && error.isRateLimited) {
                         throw error
                     }
                     failedCount++

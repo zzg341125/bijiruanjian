@@ -808,12 +808,20 @@ function unwrapWebDavResponse(response) {
     const error = new Error(response?.message || "WebDAV 请求失败");
     error.status = response?.status || 0;
     error.retryAfterMs = response?.retryAfterMs || 0;
+    error.rateLimited = Boolean(response?.rateLimited);
+    error.trafficRateExhausted = Boolean(response?.trafficRateExhausted);
     throw error;
   }
   return response.data;
 }
 
 function webDavCooldownMessage(error) {
+  if (
+    error.trafficRateExhausted ||
+    /TrafficRateExhausted|downstream traffic rate is exhausted/i.test(error.message)
+  ) {
+    return "坚果云下载流量额度已耗尽，已暂停自动同步；请等待额度重置或升级账户";
+  }
   const retryMinutes = Math.max(1, Math.ceil((error.retryAfterMs || 0) / 60_000));
   if (
     error.status === 429 ||
@@ -823,6 +831,21 @@ function webDavCooldownMessage(error) {
     return `坚果云请求过于频繁，已暂停自动同步，约 ${retryMinutes} 分钟后重试`;
   }
   return error.message;
+}
+
+function setWebDavCooldown(error) {
+  if (!error.retryAfterMs) return;
+  state.webDavCooldownUntil = Date.now() + error.retryAfterMs;
+  state.data.settings.webDavCooldownUntil = state.webDavCooldownUntil;
+  state.data.settings.webDavCooldownReason = error.trafficRateExhausted
+    ? "traffic"
+    : "rate";
+}
+
+function clearWebDavCooldown() {
+  state.webDavCooldownUntil = 0;
+  state.data.settings.webDavCooldownUntil = 0;
+  state.data.settings.webDavCooldownReason = "";
 }
 
 function mergeRemoteNotes(remoteNotes) {
@@ -846,6 +869,10 @@ async function syncWebDav({ silent = false } = {}) {
     return;
   }
   if (Date.now() < state.webDavCooldownUntil) {
+    if (state.data.settings.webDavCooldownReason === "traffic") {
+      updateWebDavStatus("坚果云下载流量额度已耗尽，自动同步已暂停");
+      return;
+    }
     const minutes = Math.max(
       1,
       Math.ceil((state.webDavCooldownUntil - Date.now()) / 60_000)
@@ -868,7 +895,7 @@ async function syncWebDav({ silent = false } = {}) {
     mergeRemoteNotes(result.notes || []);
     state.data.settings.lastWebDavSync = result.syncedAt;
     state.data.settings.webDavSyncStates = result.states || {};
-    state.webDavCooldownUntil = 0;
+    clearWebDavCooldown();
     await flushSave();
     render();
     const time = new Date(result.syncedAt).toLocaleTimeString("zh-CN", {
@@ -880,12 +907,11 @@ async function syncWebDav({ silent = false } = {}) {
     );
     if (!silent) showToast("WebDAV 同步成功");
   } catch (error) {
-    if (error.retryAfterMs) {
-      state.webDavCooldownUntil = Date.now() + error.retryAfterMs;
-    }
+    setWebDavCooldown(error);
     const message = webDavCooldownMessage(error);
     updateWebDavStatus(`同步失败：${message}`);
     if (!silent) showToast(`同步失败：${message}`);
+    await flushSave();
   } finally {
     state.syncing = false;
     elements.webDavTestButton.disabled = false;
@@ -1084,7 +1110,11 @@ function bindEvents() {
     elements.webDavPassword.value = state.data.settings.webDavPassword || "";
     elements.webDavAutoSync.checked = Boolean(state.data.settings.webDavAutoSync);
     updateWebDavStatus(
-      state.data.settings.webDavUrl
+      Date.now() < state.webDavCooldownUntil
+        ? state.data.settings.webDavCooldownReason === "traffic"
+          ? "坚果云下载流量额度已耗尽，自动同步已暂停"
+          : "WebDAV 临时限流，自动同步已暂停"
+        : state.data.settings.webDavUrl
         ? (state.data.settings.webDavAutoSync ? "自动同步已开启" : "WebDAV 已配置")
         : "尚未配置"
     );
@@ -1140,10 +1170,9 @@ function bindEvents() {
       updateWebDavStatus(`连接成功 · ${result.rootUrl}`);
       showToast("WebDAV 连接成功");
     } catch (error) {
-      if (error.retryAfterMs) {
-        state.webDavCooldownUntil = Date.now() + error.retryAfterMs;
-      }
+      setWebDavCooldown(error);
       updateWebDavStatus(`连接失败：${webDavCooldownMessage(error)}`);
+      await flushSave();
     } finally {
       elements.webDavTestButton.disabled = false;
     }
@@ -1216,6 +1245,10 @@ async function initialize() {
   state.data.settings.webDavPassword ||= "";
   state.data.settings.webDavAutoSync = Boolean(state.data.settings.webDavAutoSync);
   state.data.settings.webDavSyncStates ||= {};
+  state.data.settings.webDavCooldownUntil =
+    Number(state.data.settings.webDavCooldownUntil) || 0;
+  state.data.settings.webDavCooldownReason ||= "";
+  state.webDavCooldownUntil = state.data.settings.webDavCooldownUntil;
   state.data.settings.autoUpdateEnabled = state.data.settings.autoUpdateEnabled !== false;
   elements.autoUpdateEnabled.checked = state.data.settings.autoUpdateEnabled;
   const appVersion = await window.quyang.getAppVersion();
