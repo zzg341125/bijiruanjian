@@ -23,6 +23,7 @@ const state = {
   savedEditorRange: null,
   toastTimer: null,
   webDavTimer: null,
+  webDavCooldownUntil: 0,
   updateStartupTimer: null,
   updateTimer: null,
   syncing: false
@@ -802,6 +803,28 @@ function updateWebDavStatus(message) {
   elements.webDavStatus.textContent = message;
 }
 
+function unwrapWebDavResponse(response) {
+  if (!response?.ok) {
+    const error = new Error(response?.message || "WebDAV 请求失败");
+    error.status = response?.status || 0;
+    error.retryAfterMs = response?.retryAfterMs || 0;
+    throw error;
+  }
+  return response.data;
+}
+
+function webDavCooldownMessage(error) {
+  const retryMinutes = Math.max(1, Math.ceil((error.retryAfterMs || 0) / 60_000));
+  if (
+    error.status === 429 ||
+    error.status === 503 ||
+    /Too many requests|BlockedTemporarily/i.test(error.message)
+  ) {
+    return `坚果云请求过于频繁，已暂停自动同步，约 ${retryMinutes} 分钟后重试`;
+  }
+  return error.message;
+}
+
 function mergeRemoteNotes(remoteNotes) {
   const byId = new Map(state.data.notes.map((note) => [String(note.id), note]));
   for (const remote of remoteNotes) {
@@ -822,6 +845,14 @@ async function syncWebDav({ silent = false } = {}) {
     if (!silent) updateWebDavStatus("请先填写 WebDAV 地址");
     return;
   }
+  if (Date.now() < state.webDavCooldownUntil) {
+    const minutes = Math.max(
+      1,
+      Math.ceil((state.webDavCooldownUntil - Date.now()) / 60_000)
+    );
+    updateWebDavStatus(`WebDAV 临时限流，约 ${minutes} 分钟后自动重试`);
+    return;
+  }
   state.syncing = true;
   elements.webDavTestButton.disabled = true;
   elements.webDavSyncButton.disabled = true;
@@ -829,20 +860,32 @@ async function syncWebDav({ silent = false } = {}) {
   updateWebDavStatus("正在比较本地与远端便签…");
   try {
     await flushSave();
-    const result = await window.quyang.syncWebDav(webDavConfig(), state.data.notes);
+    const result = unwrapWebDavResponse(await window.quyang.syncWebDav(
+      webDavConfig(),
+      state.data.notes,
+      state.data.settings.webDavSyncStates || {}
+    ));
     mergeRemoteNotes(result.notes || []);
     state.data.settings.lastWebDavSync = result.syncedAt;
+    state.data.settings.webDavSyncStates = result.states || {};
+    state.webDavCooldownUntil = 0;
     await flushSave();
     render();
     const time = new Date(result.syncedAt).toLocaleTimeString("zh-CN", {
       hour: "2-digit",
       minute: "2-digit"
     });
-    updateWebDavStatus(`同步成功 · ${time} · 远端 ${result.downloaded || 0} 篇`);
+    updateWebDavStatus(
+      `同步成功 · ${time} · 远端 ${result.remoteFiles || 0} 篇 · 下载 ${result.downloaded || 0} 篇`
+    );
     if (!silent) showToast("WebDAV 同步成功");
   } catch (error) {
-    updateWebDavStatus(`同步失败：${error.message}`);
-    if (!silent) showToast(`同步失败：${error.message}`);
+    if (error.retryAfterMs) {
+      state.webDavCooldownUntil = Date.now() + error.retryAfterMs;
+    }
+    const message = webDavCooldownMessage(error);
+    updateWebDavStatus(`同步失败：${message}`);
+    if (!silent) showToast(`同步失败：${message}`);
   } finally {
     state.syncing = false;
     elements.webDavTestButton.disabled = false;
@@ -858,7 +901,10 @@ function restartAutoSync() {
     state.data.settings.webDavAutoSync &&
     state.data.settings.webDavUrl?.trim()
   ) {
-    state.webDavTimer = setInterval(() => syncWebDav({ silent: true }), 30_000);
+    state.webDavTimer = setInterval(
+      () => syncWebDav({ silent: true }),
+      10 * 60_000
+    );
   }
 }
 
@@ -1088,11 +1134,16 @@ function bindEvents() {
     elements.webDavTestButton.disabled = true;
     updateWebDavStatus("正在测试连接…");
     try {
-      const result = await window.quyang.testWebDav(webDavConfig());
+      const result = unwrapWebDavResponse(
+        await window.quyang.testWebDav(webDavConfig())
+      );
       updateWebDavStatus(`连接成功 · ${result.rootUrl}`);
       showToast("WebDAV 连接成功");
     } catch (error) {
-      updateWebDavStatus(`连接失败：${error.message}`);
+      if (error.retryAfterMs) {
+        state.webDavCooldownUntil = Date.now() + error.retryAfterMs;
+      }
+      updateWebDavStatus(`连接失败：${webDavCooldownMessage(error)}`);
     } finally {
       elements.webDavTestButton.disabled = false;
     }
@@ -1164,6 +1215,7 @@ async function initialize() {
   state.data.settings.webDavUsername ||= "";
   state.data.settings.webDavPassword ||= "";
   state.data.settings.webDavAutoSync = Boolean(state.data.settings.webDavAutoSync);
+  state.data.settings.webDavSyncStates ||= {};
   state.data.settings.autoUpdateEnabled = state.data.settings.autoUpdateEnabled !== false;
   elements.autoUpdateEnabled.checked = state.data.settings.autoUpdateEnabled;
   const appVersion = await window.quyang.getAppVersion();

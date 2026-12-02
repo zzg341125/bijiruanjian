@@ -1,7 +1,8 @@
 const crypto = require("node:crypto");
 
-const USER_AGENT = "QuyangNotes-Windows/0.11.30";
-const SYNC_INTERVAL_MILLIS = 30_000;
+const USER_AGENT = "QuyangNotes-Windows/0.11.31";
+const SYNC_INTERVAL_MILLIS = 10 * 60_000;
+const REQUEST_SPACING_MILLIS = 250;
 const MAX_REMOTE_DIRECTORIES = 100;
 const MAX_REMOTE_FILES = 5_000;
 
@@ -43,9 +44,29 @@ async function request(config, targetUrl, options = {}) {
 async function ensureText(response, action) {
   if (!response.ok && response.status !== 207) {
     const details = (await response.text().catch(() => "")).slice(0, 300);
-    throw new Error(`${action}失败：HTTP ${response.status}${details ? ` · ${details}` : ""}`);
+    const retryAfterHeader = response.headers.get("retry-after");
+    const retryAfterSeconds = Number(retryAfterHeader);
+    const retryAfterDate = Date.parse(retryAfterHeader || "");
+    const defaultCooldown = response.status === 503 ? 10 * 60_000 : 5 * 60_000;
+    const retryAfterMs = Number.isFinite(retryAfterSeconds) && retryAfterSeconds > 0
+      ? retryAfterSeconds * 1000
+      : Number.isFinite(retryAfterDate)
+        ? Math.max(0, retryAfterDate - Date.now())
+        : [429, 503].includes(response.status)
+          ? defaultCooldown
+          : 0;
+    const error = new Error(
+      `${action}失败：HTTP ${response.status}${details ? ` · ${details}` : ""}`
+    );
+    error.status = response.status;
+    error.retryAfterMs = retryAfterMs;
+    throw error;
   }
   return response;
+}
+
+function waitForRequestSpacing() {
+  return new Promise((resolve) => setTimeout(resolve, REQUEST_SPACING_MILLIS));
 }
 
 async function ensureDirectory(config) {
@@ -366,14 +387,22 @@ async function downloadRemoteNotes(config) {
   const notes = [];
   for (const file of files) {
     const response = await request(config, file.url, { method: "GET" });
-    if (!response.ok) continue;
+    await ensureText(response, `下载便签“${file.fileName}”`);
     const fallbackId = /^note-([^/]+)\.md$/i.exec(file.fileName)?.[1]
       ?.replace(/%2F/gi, "_");
     const note = parseNoteFile(await response.text(), fallbackId, {
       fileName: file.fileName,
       updatedAt: file.updatedAt
     });
-    if (note) notes.push(note);
+    if (note) {
+      notes.push({
+        ...note,
+        remoteFileName: file.fileName,
+        remoteFingerprint: file.fingerprint,
+        remoteUpdatedAt: file.updatedAt
+      });
+    }
+    await waitForRequestSpacing();
   }
   return notes;
 }
@@ -410,47 +439,108 @@ async function testConnection(input) {
     await ensureText(response, "WebDAV 连接测试");
   }
   await ensureDirectory(config);
-  const files = await listRemoteFiles(config);
   return {
     ok: true,
-    rootUrl: config.rootUrl.toString(),
-    remoteFiles: files.length
+    rootUrl: config.rootUrl.toString()
   };
 }
 
-async function syncNotes(input, localNotes) {
+async function syncNotes(input, localNotes, previousStates = {}) {
   const config = normalizeConfig(input);
   await ensureDirectory(config);
-  const remoteNotes = await downloadRemoteNotes(config);
-  const remoteById = new Map(remoteNotes.map((note) => [String(note.id), note]));
+  const files = await listRemoteFiles(config);
+  const localByRemoteName = new Map(
+    (localNotes || [])
+      .filter((note) => note.remoteFileName)
+      .map((note) => [note.remoteFileName, note])
+  );
+  const remoteSnapshots = new Map();
+  let downloaded = 0;
+
+  for (const file of files) {
+    const local = localByRemoteName.get(file.fileName);
+    const state = previousStates?.[file.fileName];
+    if (local && state?.fingerprint === file.fingerprint) {
+      remoteSnapshots.set(String(local.id), {
+        note: local,
+        updatedAt: Number(state.remoteUpdatedAt) || Number(local.updatedAt),
+        remoteFileName: file.fileName,
+        fingerprint: file.fingerprint
+      });
+      continue;
+    }
+
+    const response = await request(config, file.url, { method: "GET" });
+    await ensureText(response, `下载便签“${file.fileName}”`);
+    const fallbackId = /^note-([^/]+)\.md$/i.exec(file.fileName)?.[1]
+      ?.replace(/%2F/gi, "_");
+    const note = parseNoteFile(await response.text(), fallbackId, {
+      fileName: file.fileName,
+      updatedAt: file.updatedAt
+    });
+    if (note) {
+      remoteSnapshots.set(String(note.id), {
+        note,
+        updatedAt: Number(note.updatedAt) || file.updatedAt,
+        remoteFileName: file.fileName,
+        fingerprint: file.fingerprint
+      });
+      downloaded++;
+    }
+    await waitForRequestSpacing();
+  }
+
   const mergedById = new Map();
+  const notesToUpload = [];
 
   for (const note of localNotes || []) {
-    const remote = remoteById.get(String(note.id));
+    const remote = remoteSnapshots.get(String(note.id));
     if (!remote || Number(note.updatedAt) > Number(remote.updatedAt)) {
       mergedById.set(String(note.id), note);
+      notesToUpload.push(note);
     } else {
-      mergedById.set(String(note.id), remote);
+      mergedById.set(String(note.id), remote.note);
     }
   }
-  for (const remote of remoteNotes) {
-    if (!mergedById.has(String(remote.id))) mergedById.set(String(remote.id), remote);
+  for (const remote of remoteSnapshots.values()) {
+    if (!mergedById.has(String(remote.note.id))) {
+      mergedById.set(String(remote.note.id), remote.note);
+    }
   }
 
   const merged = [...mergedById.values()];
   let uploaded = 0;
-  for (const note of merged) {
-    const remote = remoteById.get(String(note.id));
-    if (!remote || Number(note.updatedAt) > Number(remote.updatedAt)) {
-      await uploadNote(config, note, note.remoteFileName || remote?.remoteFileName);
-      uploaded++;
-    }
+  const nextStates = { ...(previousStates || {}) };
+  for (const note of notesToUpload) {
+    const snapshot = remoteSnapshots.get(String(note.id));
+    const remoteFileName = note.remoteFileName ||
+      snapshot?.remoteFileName ||
+      defaultNoteFileName(note.id);
+    note.remoteFileName = remoteFileName;
+    await uploadNote(config, note, remoteFileName);
+    uploaded++;
+    nextStates[remoteFileName] = {
+      fingerprint: "",
+      remoteUpdatedAt: Number(note.updatedAt),
+      localUpdatedAt: Number(note.updatedAt)
+    };
+    await waitForRequestSpacing();
+  }
+  for (const snapshot of remoteSnapshots.values()) {
+    const mergedNote = mergedById.get(String(snapshot.note.id));
+    nextStates[snapshot.remoteFileName] = {
+      fingerprint: snapshot.fingerprint,
+      remoteUpdatedAt: snapshot.updatedAt,
+      localUpdatedAt: Number(mergedNote?.updatedAt) || snapshot.updatedAt
+    };
   }
 
   return {
     notes: merged,
     uploaded,
-    downloaded: remoteNotes.length,
+    downloaded,
+    remoteFiles: files.length,
+    states: nextStates,
     rootUrl: config.rootUrl.toString(),
     syncedAt: Date.now()
   };

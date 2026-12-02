@@ -8,7 +8,8 @@ contextBridge.exposeInMainWorld("quyang", {
   exportData: (data) => ipcRenderer.invoke("data:export", data),
   exportHtml: (payload) => ipcRenderer.invoke("note:export-html", payload),
   testWebDav: (config) => ipcRenderer.invoke("webdav:test", config),
-  syncWebDav: (config, notes) => ipcRenderer.invoke("webdav:sync", config, notes),
+  syncWebDav: (config, notes, states) =>
+    ipcRenderer.invoke("webdav:sync", config, notes, states),
   downloadWebDav: (config) => ipcRenderer.invoke("webdav:download", config),
   getAppVersion: () => ipcRenderer.invoke("updater:version"),
   checkForUpdates: () => ipcRenderer.invoke("updater:check"),

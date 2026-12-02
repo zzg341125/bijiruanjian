@@ -5,8 +5,9 @@ import org.junit.Test
 
 class OnlineSyncManagerTest {
     @Test
-    fun foregroundSyncIntervalIsThirtySeconds() {
-        assertEquals(30_000L, OnlineSyncManager.FOREGROUND_SYNC_INTERVAL_MILLIS)
+    fun foregroundSyncIntervalIsTenMinutes() {
+        assertEquals(10 * 60_000L, OnlineSyncManager.FOREGROUND_SYNC_INTERVAL_MILLIS)
+        assertEquals(250L, WEBDAV_REQUEST_SPACING_MILLIS)
     }
 
     @Test

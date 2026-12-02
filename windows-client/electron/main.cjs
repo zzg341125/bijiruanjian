@@ -35,6 +35,7 @@ async function loadData() {
         webDavUsername: "",
         webDavPassword: "",
         webDavAutoSync: false,
+        webDavSyncStates: {},
         autoUpdateEnabled: true
       }
     };
@@ -191,9 +192,25 @@ ipcMain.handle("note:export-html", async (_event, payload) => {
   return true;
 });
 
-ipcMain.handle("webdav:test", (_event, config) => webdav.testConnection(config));
-ipcMain.handle("webdav:sync", (_event, config, notes) => webdav.syncNotes(config, notes));
-ipcMain.handle("webdav:download", (_event, config) => webdav.downloadNotes(config));
+async function runWebDav(action) {
+  try {
+    return { ok: true, data: await action() };
+  } catch (error) {
+    return {
+      ok: false,
+      message: error.message,
+      status: error.status || 0,
+      retryAfterMs: error.retryAfterMs || 0
+    };
+  }
+}
+
+ipcMain.handle("webdav:test", (_event, config) =>
+  runWebDav(() => webdav.testConnection(config)));
+ipcMain.handle("webdav:sync", (_event, config, notes, states) =>
+  runWebDav(() => webdav.syncNotes(config, notes, states)));
+ipcMain.handle("webdav:download", (_event, config) =>
+  runWebDav(() => webdav.downloadNotes(config)));
 
 ipcMain.handle("updater:version", () => app.getVersion());
 ipcMain.handle("updater:check", async () => {

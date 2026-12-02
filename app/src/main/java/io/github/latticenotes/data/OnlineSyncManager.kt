@@ -13,7 +13,7 @@ import java.security.MessageDigest
 import kotlin.math.ceil
 
 object OnlineSyncManager {
-    const val FOREGROUND_SYNC_INTERVAL_MILLIS = 30_000L
+    const val FOREGROUND_SYNC_INTERVAL_MILLIS = 10 * 60_000L
     private val syncMutex = Mutex()
     private val cooldown = SyncCooldown()
     private val _events = MutableSharedFlow<SyncEvent>(extraBufferCapacity = 8)
@@ -222,7 +222,7 @@ object OnlineSyncManager {
                         deletedRemoteCount++
                     } else {
                         failedRemoteNames += name
-                        if ((result.exceptionOrNull() as? WebDavHttpException)?.code == 429) {
+                        if ((result.exceptionOrNull() as? WebDavHttpException)?.code in setOf(429, 503)) {
                             break
                         }
                     }

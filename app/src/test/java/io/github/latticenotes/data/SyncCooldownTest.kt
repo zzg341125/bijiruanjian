@@ -26,6 +26,6 @@ class SyncCooldownTest {
 
         cooldown.block(retryAfterSeconds = null)
 
-        assertEquals(300_000L, cooldown.remainingMillis())
+        assertEquals(600_000L, cooldown.remainingMillis())
     }
 }

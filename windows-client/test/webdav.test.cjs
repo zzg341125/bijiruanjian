@@ -53,6 +53,7 @@ test("imports ordinary Markdown without proprietary metadata", () => {
 });
 
 test("sync imports Markdown files from the WebDAV root and subdirectories", async () => {
+  let getCount = 0;
   const server = http.createServer((request, response) => {
     if (request.method === "MKCOL") {
       response.writeHead(405).end();
@@ -105,6 +106,7 @@ test("sync imports Markdown files from the WebDAV root and subdirectories", asyn
       `);
       return;
     }
+    if (request.method === "GET") getCount++;
     if (request.method === "GET" && request.url === "/notes/old.md") {
       response.writeHead(200, { "Content-Type": "text/markdown" }).end("# 旧格式\n\n同步正文");
       return;
@@ -145,10 +147,19 @@ test("sync imports Markdown files from the WebDAV root and subdirectories", asyn
       []
     );
     assert.equal(result.downloaded, 3);
+    assert.equal(getCount, 3);
     assert.deepEqual(
       result.notes.map((note) => note.title).sort(),
       ["Windows 笔记", "旧笔记", "日常"].sort()
     );
+
+    const second = await syncNotes(
+      { fileUrl: `http://127.0.0.1:${port}/notes/`, username: "u", password: "p" },
+      result.notes,
+      result.states
+    );
+    assert.equal(second.downloaded, 0);
+    assert.equal(getCount, 3);
   } finally {
     await new Promise((resolve) => server.close(resolve));
   }

@@ -19,7 +19,7 @@ class SyncCooldown(
         (blockedUntilMillis - clock()).coerceAtLeast(0)
 
     companion object {
-        private const val DEFAULT_COOLDOWN_SECONDS = 300L
+        private const val DEFAULT_COOLDOWN_SECONDS = 600L
         private const val MAX_COOLDOWN_SECONDS = 1_800L
     }
 }

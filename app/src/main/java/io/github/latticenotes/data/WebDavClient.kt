@@ -16,6 +16,7 @@ import java.net.URLDecoder
 import java.util.concurrent.TimeUnit
 
 private const val SYNC_FOLDER_NAME = "曲阳便签"
+internal const val WEBDAV_REQUEST_SPACING_MILLIS = 250L
 
 data class WebDavConfig(
     val fileUrl: String,
@@ -92,7 +93,7 @@ data class WebDavConfig(
 
 class WebDavClient(
     private val config: WebDavConfig,
-    private val requestSpacingMillis: Long = 150,
+    private val requestSpacingMillis: Long = WEBDAV_REQUEST_SPACING_MILLIS,
 ) {
     var directoryPageCount: Int = 0
         private set
@@ -172,7 +173,7 @@ class WebDavClient(
                 uploadedCount++
             } catch (error: Throwable) {
                 failedNames += name
-                if (error is WebDavHttpException && error.code == 429) {
+                if (error is WebDavHttpException && error.code in setOf(429, 503)) {
                     rateLimited = true
                 }
             }
@@ -252,7 +253,7 @@ class WebDavClient(
                 contents[file.name] = downloadFrom(file.url)
             } catch (error: Throwable) {
                 failedNames += file.name
-                if (error is WebDavHttpException && error.code == 429) {
+                if (error is WebDavHttpException && error.code in setOf(429, 503)) {
                     rateLimited = true
                 }
             }
@@ -334,6 +335,7 @@ class WebDavClient(
                     }
                 }
             }
+            if (requestSpacingMillis > 0) delay(requestSpacingMillis)
         }
         directoryPageCount = scannedPages
         skippedNonNoteFileCount = skippedFiles

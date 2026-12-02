@@ -330,8 +330,8 @@ fun SettingsScreen(
                     )
                     SettingsRowDivider()
                     SettingsSwitchRow(
-                        title = "自动同步（前台每 30 秒）",
-                        subtitle = "本地、远端与上次记录三方比较；支持批量文件和删除保护",
+                        title = "自动同步（前台每 10 分钟）",
+                        subtitle = "仅下载新增或指纹变化的文件；内含请求间隔、增量同步和限流冷却",
                         checked = settings.webDavAutoSync,
                         onCheckedChange = {
                             scope.launch { settingsRepository.setWebDavAutoSync(it) }
