@@ -52,6 +52,8 @@ object OnlineSyncManager {
         val result = withContext(Dispatchers.IO) {
             runCatching {
                 repository.repairLegacyYamlFrontmatterBodies()
+                val repairDuplicateTitles =
+                    repository.shouldRepairDuplicateTitleUploads()
                 val client = WebDavClient(
                     WebDavConfig(
                         fileUrl = settings.webDavUrl,
@@ -68,12 +70,28 @@ object OnlineSyncManager {
                     addAll(localBefore.keys)
                     addAll(states.keys)
                 }
-                val actions = allNames.associateWith { name ->
+                val plannedActions = allNames.associateWith { name ->
                     ObsidianSyncPlanner.plan(
                         localHash = localBefore[name]?.sha256(),
                         remoteFingerprint = remoteByName[name]?.fingerprint,
                         previous = states[name],
                     )
+                }
+                val duplicateTitleNames = if (repairDuplicateTitles) {
+                    duplicateTitleFileNames(localBefore)
+                } else {
+                    emptySet<String>()
+                }
+                val actions = plannedActions.mapValues { (name, action) ->
+                    if (
+                        name in duplicateTitleNames &&
+                        remoteByName[name] == null &&
+                        action == ObsidianSyncAction.DELETE_LOCAL
+                    ) {
+                        ObsidianSyncAction.UPLOAD
+                    } else {
+                        action
+                    }
                 }
                 val plannedDeletionCount = actions.values.count {
                     it == ObsidianSyncAction.DELETE_LOCAL ||
@@ -273,6 +291,9 @@ object OnlineSyncManager {
                 }
                 val failedNames = (failedRemoteNames + uploadResult.failedNames).toSet()
                 repository.saveMarkdownSyncStates(states)
+                if (repairDuplicateTitles && failedNames.isEmpty()) {
+                    repository.markDuplicateTitleUploadsRepaired()
+                }
                 val binaryResult = syncBinaryFiles(client, repository)
                 buildString {
                     append("Markdown 同步完成：远端 ${remoteFiles.size} 个")
@@ -326,6 +347,22 @@ object OnlineSyncManager {
 
     internal fun isSuccessfulSyncMessage(message: String): Boolean =
         message.startsWith("Markdown 同步完成")
+
+    internal fun duplicateTitleFileNames(files: Map<String, String>): Set<String> =
+        files.entries
+            .mapNotNull { (name, content) ->
+                val title = MarkdownNoteCodec.decode(content, name)
+                    ?.note
+                    ?.title
+                    ?.trim()
+                    ?.lowercase()
+                title?.takeIf { it.isNotBlank() }?.let { it to name }
+            }
+            .groupBy({ it.first }, { it.second })
+            .values
+            .filter { it.size > 1 }
+            .flatten()
+            .toSet()
 
     private suspend fun syncBinaryFiles(
         client: WebDavClient,

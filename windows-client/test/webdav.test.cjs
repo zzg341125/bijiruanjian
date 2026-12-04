@@ -68,7 +68,7 @@ test("uses the same stable numeric ID as Android for external files", () => {
   );
 });
 
-test("deduplicates notes that share the same title", () => {
+test("keeps same-title notes when their remote files differ", () => {
   const result = deduplicateLocalNotes([
     {
       id: "1",
@@ -96,9 +96,10 @@ test("deduplicates notes that share the same title", () => {
     }
   ]);
 
-  assert.equal(result.length, 1);
+  assert.equal(result.length, 2);
   assert.equal(result[0].id, "2");
-  assert.equal(result[0].remoteFileName, "同名便签.md");
+  assert.equal(result[1].id, "3");
+  assert.equal(result[1].remoteFileName, "另一个文件.md");
 });
 
 test("normalizes Windows UUID notes to the same ID used by Android", async () => {
@@ -479,7 +480,7 @@ test("removes duplicate remote files that represent the same note", async () => 
   }
 });
 
-test("keeps only the newest remote file when titles are identical", async () => {
+test("keeps all remote files when titles are identical but IDs differ", async () => {
   let deleteCount = 0;
   const server = http.createServer((request, response) => {
     if (request.method === "MKCOL") {
@@ -535,12 +536,13 @@ test("keeps only the newest remote file when titles are identical", async () => 
       []
     );
 
-    assert.equal(result.notes.length, 1);
-    assert.equal(result.notes[0].title, "同名便签");
-    assert.equal(result.notes[0].bodyMarkdown, "新正文");
-    assert.equal(result.notes[0].remoteFileName, "新同名.md");
-    assert.equal(deleteCount, 1);
-    assert.equal(result.deduplicated, 1);
+    assert.equal(result.notes.length, 2);
+    assert.deepEqual(
+      result.notes.map((note) => note.bodyMarkdown).sort(),
+      ["新正文", "旧正文"].sort()
+    );
+    assert.equal(deleteCount, 0);
+    assert.equal(result.deduplicated, 0);
   } finally {
     await new Promise((resolve) => server.close(resolve));
   }

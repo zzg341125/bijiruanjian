@@ -1,5 +1,6 @@
 package io.github.latticenotes.data
 
+import io.github.latticenotes.backup.MarkdownNoteCodec
 import org.junit.Assert.assertEquals
 import org.junit.Test
 
@@ -23,6 +24,29 @@ class OnlineSyncManagerTest {
             OnlineSyncManager.isSuccessfulSyncMessage(
                 "WebDAV 自动同步失败：连接超时",
             ),
+        )
+    }
+
+    @Test
+    fun duplicateTitlesAreDetectedByNoteTitleInsteadOfFileName() {
+        val files = mapOf(
+            "实验.md" to MarkdownNoteCodec.encode(
+                NoteEntity(id = 1, title = "实验", body = "第一份"),
+                emptyList(),
+            ),
+            "实验 (2).md" to MarkdownNoteCodec.encode(
+                NoteEntity(id = 2, title = "实验", body = "第二份"),
+                emptyList(),
+            ),
+            "其他.md" to MarkdownNoteCodec.encode(
+                NoteEntity(id = 3, title = "其他", body = "第三份"),
+                emptyList(),
+            ),
+        )
+
+        assertEquals(
+            setOf("实验.md", "实验 (2).md"),
+            OnlineSyncManager.duplicateTitleFileNames(files),
         )
     }
 }

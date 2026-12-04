@@ -494,6 +494,20 @@ class NotesRepository(
         repaired
     }
 
+    suspend fun shouldRepairDuplicateTitleUploads(): Boolean =
+        withContext(Dispatchers.IO) {
+            context.getSharedPreferences("maintenance", Context.MODE_PRIVATE)
+                .getBoolean(DUPLICATE_TITLE_REPAIRED, false)
+                .not()
+        }
+
+    suspend fun markDuplicateTitleUploadsRepaired() = withContext(Dispatchers.IO) {
+        context.getSharedPreferences("maintenance", Context.MODE_PRIVATE)
+            .edit()
+            .putBoolean(DUPLICATE_TITLE_REPAIRED, true)
+            .apply()
+    }
+
     suspend fun getAllMarkdownFiles(): Map<String, String> = withContext(Dispatchers.IO) {
         val headers = dao.getAllNoteHeaders()
         headers.filter { it.trashed }.forEach {
@@ -1034,6 +1048,7 @@ class NotesRepository(
         private const val SYNC_STATE_FILE = ".sync-state"
         private const val BINARY_SYNC_STATE_FILE = ".binary-sync-state"
         private const val LEGACY_YAML_REPAIRED = "legacy_yaml_frontmatter_repaired_v1"
+        private const val DUPLICATE_TITLE_REPAIRED = "duplicate_title_uploads_repaired_v1"
         private val LEGACY_YAML_BODY = Regex(
             """\A---\r?\n[\s\S]*?\nbodyMarkdownBase64:""",
         )
