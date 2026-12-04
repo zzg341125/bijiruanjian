@@ -1,6 +1,6 @@
 const crypto = require("node:crypto");
 
-const USER_AGENT = "QuyangNotes-Windows/0.11.35";
+const USER_AGENT = "QuyangNotes-Windows/0.11.36";
 const SYNC_INTERVAL_MILLIS = 10 * 60_000;
 const REQUEST_SPACING_MILLIS = 250;
 const TRAFFIC_QUOTA_COOLDOWN_MILLIS = 6 * 60 * 60_000;
@@ -183,6 +183,21 @@ function stableNoteIdForFileName(fileName) {
 function normalizedNoteId(value, fileName) {
   const id = String(value || "").trim();
   return /^\d+$/.test(id) ? id : stableNoteIdForFileName(fileName);
+}
+
+function noteContentHash(note) {
+  const content = JSON.stringify({
+    title: String(note?.title || ""),
+    bodyMarkdown: String(note?.bodyMarkdown || ""),
+    createdAt: Number(note?.createdAt) || 0,
+    updatedAt: Number(note?.updatedAt) || 0,
+    starred: Boolean(note?.starred),
+    pinned: Boolean(note?.pinned),
+    trashed: Boolean(note?.trashed),
+    folderId: note?.folderId == null ? null : String(note.folderId),
+    tags: String(note?.tags || "")
+  });
+  return crypto.createHash("sha256").update(content, "utf8").digest("hex");
 }
 
 function fileNameTitle(fileName) {
@@ -538,12 +553,18 @@ async function syncNotes(input, localNotes, previousStates = {}) {
   for (const file of files) {
     const local = localByRemoteName.get(file.fileName);
     const state = previousStates?.[file.fileName];
-    if (local && state?.fingerprint === file.fingerprint) {
+    if (
+      local &&
+      state?.fingerprint === file.fingerprint &&
+      state.syncedContentHash &&
+      state.syncedContentHash === noteContentHash(local)
+    ) {
       keepRemoteSnapshot({
         note: local,
         updatedAt: Number(state.remoteUpdatedAt) || Number(local.updatedAt),
         remoteFileName: file.fileName,
-        fingerprint: file.fingerprint
+        fingerprint: file.fingerprint,
+        contentHash: state.syncedContentHash
       });
       continue;
     }
@@ -561,7 +582,8 @@ async function syncNotes(input, localNotes, previousStates = {}) {
         note,
         updatedAt: Number(note.updatedAt) || file.updatedAt,
         remoteFileName: file.fileName,
-        fingerprint: file.fingerprint
+        fingerprint: file.fingerprint,
+        contentHash: noteContentHash(note)
       });
       downloaded++;
     }
@@ -600,7 +622,8 @@ async function syncNotes(input, localNotes, previousStates = {}) {
     nextStates[remoteFileName] = {
       fingerprint: "",
       remoteUpdatedAt: Number(note.updatedAt),
-      localUpdatedAt: Number(note.updatedAt)
+      localUpdatedAt: Number(note.updatedAt),
+      syncedContentHash: noteContentHash(note)
     };
     await waitForRequestSpacing();
   }
@@ -609,7 +632,8 @@ async function syncNotes(input, localNotes, previousStates = {}) {
     nextStates[snapshot.remoteFileName] = {
       fingerprint: snapshot.fingerprint,
       remoteUpdatedAt: snapshot.updatedAt,
-      localUpdatedAt: Number(mergedNote?.updatedAt) || snapshot.updatedAt
+      localUpdatedAt: Number(mergedNote?.updatedAt) || snapshot.updatedAt,
+      syncedContentHash: noteContentHash(mergedNote || snapshot.note)
     };
   }
   const retainedRemoteNames = new Set(

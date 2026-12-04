@@ -157,6 +157,94 @@ test("normalizes Windows UUID notes to the same ID used by Android", async () =>
   }
 });
 
+test("downloads matching fingerprints when the stored content hash is missing", async () => {
+  const fileName = "2026年12月份亡人事故.md";
+  let getCount = 0;
+  const server = http.createServer((request, response) => {
+    if (request.method === "MKCOL") {
+      response.writeHead(405).end();
+      return;
+    }
+    if (request.method === "PROPFIND") {
+      response.writeHead(207, { "Content-Type": "application/xml; charset=utf-8" }).end(`
+        <d:multistatus xmlns:d="DAV:">
+          <d:response>
+            <d:href>/notes/</d:href>
+            <d:propstat><d:prop><d:resourcetype><d:collection/></d:resourcetype></d:prop></d:propstat>
+          </d:response>
+          <d:response>
+            <d:href>/notes/${encodeURIComponent(fileName)}</d:href>
+            <d:propstat><d:prop><d:resourcetype/><d:getetag>"same"</d:getetag></d:prop></d:propstat>
+          </d:response>
+        </d:multistatus>
+      `);
+      return;
+    }
+    if (request.method === "GET") {
+      getCount++;
+      response.writeHead(200, { "Content-Type": "text/markdown" }).end([
+        "<!-- quyang-note",
+        "version=1",
+        "id=42",
+        `title=${encodedTitle("2026年12月份亡人事故")}`,
+        "created-at=1000",
+        "updated-at=2000",
+        "trashed=false",
+        "-->",
+        "",
+        "# 2026年12月份亡人事故",
+        "",
+        "Android 修改后的正文"
+      ].join("\n"));
+      return;
+    }
+    response.writeHead(404).end();
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  try {
+    const { port } = server.address();
+    const localNote = {
+      id: "42",
+      remoteFileName: fileName,
+      title: "2026年12月份亡人事故",
+      bodyMarkdown: "Windows 旧正文",
+      bodyText: "Windows 旧正文",
+      createdAt: 1000,
+      updatedAt: 2000,
+      starred: false,
+      pinned: false,
+      trashed: false,
+      folderId: null,
+      attachments: []
+    };
+    const previousStates = {
+      [fileName]: {
+        fingerprint: "\"same\"",
+        remoteUpdatedAt: 2000,
+        localUpdatedAt: 2000
+      }
+    };
+    const result = await syncNotes(
+      { fileUrl: `http://127.0.0.1:${port}/notes/`, username: "u", password: "p" },
+      [localNote],
+      previousStates
+    );
+
+    assert.equal(getCount, 1);
+    assert.equal(result.notes[0].bodyMarkdown, "Android 修改后的正文");
+    assert.match(result.states[fileName].syncedContentHash, /^[0-9a-f]{64}$/);
+
+    await syncNotes(
+      { fileUrl: `http://127.0.0.1:${port}/notes/`, username: "u", password: "p" },
+      result.notes,
+      result.states
+    );
+    assert.equal(getCount, 1);
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+  }
+});
+
 test("removes duplicate remote files that represent the same note", async () => {
   let deleteCount = 0;
   const server = http.createServer((request, response) => {
