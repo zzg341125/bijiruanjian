@@ -1,7 +1,11 @@
 const assert = require("node:assert/strict");
 const http = require("node:http");
 const { test } = require("node:test");
-const { parseNoteFile, syncNotes } = require("../electron/webdav.cjs");
+const {
+  parseNoteFile,
+  stableNoteIdForFileName,
+  syncNotes
+} = require("../electron/webdav.cjs");
 
 function encodedTitle(value) {
   return Buffer.from(value, "utf8").toString("base64url");
@@ -49,7 +53,177 @@ test("imports ordinary Markdown without proprietary metadata", () => {
   assert.equal(note.title, "旧笔记");
   assert.equal(note.bodyMarkdown, "第一段\n\n- 第二段");
   assert.equal(note.updatedAt, 1700000003000);
-  assert.match(note.id, /^remote-[0-9a-f]{32}$/);
+  assert.equal(note.id, stableNoteIdForFileName("旧笔记.md"));
+});
+
+test("uses the same stable numeric ID as Android for external files", () => {
+  assert.equal(
+    stableNoteIdForFileName("note-windows-uuid.md"),
+    "4611686018902050693"
+  );
+  assert.equal(
+    stableNoteIdForFileName("旧笔记.md"),
+    "9223372036478030882"
+  );
+});
+
+test("normalizes Windows UUID notes to the same ID used by Android", async () => {
+  const fileName = "note-windows-uuid.md";
+  const stableId = stableNoteIdForFileName(fileName);
+  const server = http.createServer((request, response) => {
+    if (request.method === "MKCOL") {
+      response.writeHead(405).end();
+      return;
+    }
+    if (request.method === "PROPFIND") {
+      response.writeHead(207, { "Content-Type": "application/xml; charset=utf-8" }).end(`
+        <d:multistatus xmlns:d="DAV:">
+          <d:response>
+            <d:href>/notes/</d:href>
+            <d:propstat><d:prop><d:resourcetype><d:collection/></d:resourcetype></d:prop></d:propstat>
+          </d:response>
+          <d:response>
+            <d:href>/notes/${fileName}</d:href>
+            <d:propstat><d:prop>
+              <d:resourcetype/>
+              <d:getetag>"stable-id"</d:getetag>
+            </d:prop></d:propstat>
+          </d:response>
+        </d:multistatus>
+      `);
+      return;
+    }
+    if (request.method === "GET") {
+      response.writeHead(200, { "Content-Type": "text/markdown" }).end([
+        "<!-- quyang-note",
+        "version=1",
+        `id=${stableId}`,
+        `title=${encodedTitle("统一身份")}`,
+        "created-at=1000",
+        "updated-at=2000",
+        "trashed=false",
+        "-->",
+        "",
+        "# 统一身份",
+        "",
+        "远端正文"
+      ].join("\n"));
+      return;
+    }
+    response.writeHead(404).end();
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  try {
+    const { port } = server.address();
+    const result = await syncNotes(
+      { fileUrl: `http://127.0.0.1:${port}/notes/`, username: "u", password: "p" },
+      [
+        {
+          id: "windows-uuid",
+          remoteFileName: fileName,
+          title: "统一身份",
+          bodyMarkdown: "旧正文",
+          bodyText: "旧正文",
+          createdAt: 1000,
+          updatedAt: 1000,
+          starred: false,
+          pinned: false,
+          trashed: false,
+          folderId: null,
+          attachments: []
+        },
+        {
+          id: stableId,
+          remoteFileName: fileName,
+          title: "统一身份",
+          bodyMarkdown: "重复正文",
+          bodyText: "重复正文",
+          createdAt: 1000,
+          updatedAt: 500,
+          starred: false,
+          pinned: false,
+          trashed: false,
+          folderId: null,
+          attachments: []
+        }
+      ]
+    );
+
+    assert.equal(result.notes.length, 1);
+    assert.equal(result.notes[0].id, stableId);
+    assert.equal(result.uploaded, 0);
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+  }
+});
+
+test("removes duplicate remote files that represent the same note", async () => {
+  let deleteCount = 0;
+  const server = http.createServer((request, response) => {
+    if (request.method === "MKCOL") {
+      response.writeHead(405).end();
+      return;
+    }
+    if (request.method === "PROPFIND") {
+      response.writeHead(207, { "Content-Type": "application/xml; charset=utf-8" }).end(`
+        <d:multistatus xmlns:d="DAV:">
+          <d:response>
+            <d:href>/notes/</d:href>
+            <d:propstat><d:prop><d:resourcetype><d:collection/></d:resourcetype></d:prop></d:propstat>
+          </d:response>
+          <d:response>
+            <d:href>/notes/note-42.md</d:href>
+            <d:propstat><d:prop><d:resourcetype/><d:getetag>"one"</d:getetag></d:prop></d:propstat>
+          </d:response>
+          <d:response>
+            <d:href>/notes/重复便签.md</d:href>
+            <d:propstat><d:prop><d:resourcetype/><d:getetag>"two"</d:getetag></d:prop></d:propstat>
+          </d:response>
+        </d:multistatus>
+      `);
+      return;
+    }
+    if (request.method === "GET") {
+      const title = request.url.includes("note-42") ? "第一份" : "第二份";
+      response.writeHead(200, { "Content-Type": "text/markdown" }).end([
+        "<!-- quyang-note",
+        "version=1",
+        "id=42",
+        `title=${encodedTitle("同一便签")}`,
+        "created-at=1000",
+        "updated-at=2000",
+        "trashed=false",
+        "-->",
+        "",
+        `# 同一便签`,
+        "",
+        title
+      ].join("\n"));
+      return;
+    }
+    if (request.method === "DELETE") {
+      deleteCount++;
+      response.writeHead(204).end();
+      return;
+    }
+    response.writeHead(404).end();
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  try {
+    const { port } = server.address();
+    const result = await syncNotes(
+      { fileUrl: `http://127.0.0.1:${port}/notes/`, username: "u", password: "p" },
+      []
+    );
+
+    assert.equal(result.notes.length, 1);
+    assert.equal(result.notes[0].remoteFileName, "note-42.md");
+    assert.equal(result.remoteFiles, 2);
+    assert.equal(deleteCount, 1);
+    assert.equal(result.deduplicated, 1);
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+  }
 });
 
 test("sync imports Markdown files from the WebDAV root and subdirectories", async () => {

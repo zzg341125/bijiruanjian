@@ -12,6 +12,14 @@ import org.junit.Test
 
 class MarkdownNoteCodecTest {
     @Test
+    fun externalFileNamesUseStableCrossPlatformIds() {
+        assertEquals(
+            4_611_686_018_902_050_693L,
+            MarkdownNoteCodec.externalNoteId("note-windows-uuid.md"),
+        )
+    }
+
+    @Test
     fun plainMarkdownUsesFileAndHeadingAsTitle() {
         val markdown = "# RustDesk远程控制软件\n\n正文内容"
 

@@ -1,6 +1,6 @@
 const crypto = require("node:crypto");
 
-const USER_AGENT = "QuyangNotes-Windows/0.11.32";
+const USER_AGENT = "QuyangNotes-Windows/0.11.33";
 const SYNC_INTERVAL_MILLIS = 10 * 60_000;
 const REQUEST_SPACING_MILLIS = 250;
 const TRAFFIC_QUOTA_COOLDOWN_MILLIS = 6 * 60 * 60_000;
@@ -170,12 +170,19 @@ function frontmatterValues(source) {
   );
 }
 
-function stableRemoteId(fileName) {
-  const hash = crypto.createHash("sha256")
-    .update(String(fileName || "markdown"))
-    .digest("hex")
-    .slice(0, 32);
-  return `remote-${hash}`;
+function stableNoteIdForFileName(fileName) {
+  let hash = 0;
+  const value = String(fileName || "markdown").toLowerCase();
+  for (let index = 0; index < value.length; index++) {
+    hash = (Math.imul(hash, 31) + value.charCodeAt(index)) | 0;
+  }
+  const externalIdBase = 1n << 62n;
+  return (externalIdBase | BigInt.asUintN(62, BigInt(hash))).toString();
+}
+
+function normalizedNoteId(value, fileName) {
+  const id = String(value || "").trim();
+  return /^\d+$/.test(id) ? id : stableNoteIdForFileName(fileName);
 }
 
 function fileNameTitle(fileName) {
@@ -217,7 +224,7 @@ function parseNoteFile(content, fallbackId, options = {}) {
     const plainBody = source.slice(androidHeader[0].length);
     const bodyMarkdown = stripLeadingHeading(plainBody, title);
     return {
-      id: String(values.get("id") || fallbackId || stableRemoteId(fileName)),
+      id: normalizedNoteId(values.get("id") || fallbackId, fileName),
       title,
       bodyMarkdown,
       bodyText: markdownToPlainText(bodyMarkdown),
@@ -248,7 +255,10 @@ function parseNoteFile(content, fallbackId, options = {}) {
       ? (encodedBody ? decodedBody.trim() : stripLeadingHeading(decodedBody, title))
       : legacyBody;
     return {
-      id: String(unquote(values.get("id") || JSON.stringify(fallbackId || stableRemoteId(fileName)))),
+      id: normalizedNoteId(
+        unquote(values.get("id") || JSON.stringify(fallbackId || "")),
+        fileName
+      ),
       title,
       bodyMarkdown,
       ...(legacyBody && !encodedBody ? { bodyHtml: legacyBody } : {}),
@@ -270,7 +280,7 @@ function parseNoteFile(content, fallbackId, options = {}) {
     ? source.slice(heading[0].length).trim()
     : source.trim();
   return {
-    id: String(fallbackId || stableRemoteId(fileName)),
+    id: normalizedNoteId(fallbackId, fileName),
     title,
     bodyMarkdown,
     bodyText: markdownToPlainText(bodyMarkdown),
@@ -463,19 +473,73 @@ async function syncNotes(input, localNotes, previousStates = {}) {
   const config = normalizeConfig(input);
   await ensureDirectory(config);
   const files = await listRemoteFiles(config);
+  const normalizedLocalNotes = [];
+  const localById = new Map();
+  for (const sourceNote of localNotes || []) {
+    const fileName = sourceNote.remoteFileName ||
+      defaultNoteFileName(sourceNote.id);
+    const note = {
+      ...sourceNote,
+      id: normalizedNoteId(sourceNote.id, fileName)
+    };
+    const existing = localById.get(note.id);
+    if (!existing || Number(note.updatedAt) >= Number(existing.updatedAt)) {
+      if (existing) note.remoteFileName ||= existing.remoteFileName;
+      localById.set(note.id, note);
+    }
+  }
+  normalizedLocalNotes.push(...localById.values());
   const localByRemoteName = new Map(
-    (localNotes || [])
+    normalizedLocalNotes
       .filter((note) => note.remoteFileName)
       .map((note) => [note.remoteFileName, note])
   );
+  const preferredRemoteNameById = new Map(
+    normalizedLocalNotes
+      .filter((note) => note.remoteFileName)
+      .map((note) => [String(note.id), note.remoteFileName])
+  );
   const remoteSnapshots = new Map();
+  const duplicateRemoteFiles = new Set();
   let downloaded = 0;
+
+  function snapshotRank(snapshot) {
+    if (
+      preferredRemoteNameById.get(String(snapshot.note.id)) ===
+      snapshot.remoteFileName
+    ) {
+      return 2;
+    }
+    return snapshot.remoteFileName ===
+      defaultNoteFileName(snapshot.note.id) ? 1 : 0;
+  }
+
+  function keepRemoteSnapshot(snapshot) {
+    const existing = remoteSnapshots.get(String(snapshot.note.id));
+    if (!existing) {
+      remoteSnapshots.set(String(snapshot.note.id), snapshot);
+      return;
+    }
+    const rankDifference = snapshotRank(snapshot) - snapshotRank(existing);
+    if (
+      rankDifference > 0 ||
+      (
+        rankDifference === 0 &&
+        Number(snapshot.updatedAt) >= Number(existing.updatedAt)
+      )
+    ) {
+      duplicateRemoteFiles.add(existing.remoteFileName);
+      remoteSnapshots.set(String(snapshot.note.id), snapshot);
+    } else {
+      duplicateRemoteFiles.add(snapshot.remoteFileName);
+    }
+  }
 
   for (const file of files) {
     const local = localByRemoteName.get(file.fileName);
     const state = previousStates?.[file.fileName];
     if (local && state?.fingerprint === file.fingerprint) {
-      remoteSnapshots.set(String(local.id), {
+      keepRemoteSnapshot({
         note: local,
         updatedAt: Number(state.remoteUpdatedAt) || Number(local.updatedAt),
         remoteFileName: file.fileName,
@@ -493,7 +557,7 @@ async function syncNotes(input, localNotes, previousStates = {}) {
       updatedAt: file.updatedAt
     });
     if (note) {
-      remoteSnapshots.set(String(note.id), {
+      keepRemoteSnapshot({
         note,
         updatedAt: Number(note.updatedAt) || file.updatedAt,
         remoteFileName: file.fileName,
@@ -507,7 +571,7 @@ async function syncNotes(input, localNotes, previousStates = {}) {
   const mergedById = new Map();
   const notesToUpload = [];
 
-  for (const note of localNotes || []) {
+  for (const note of normalizedLocalNotes) {
     const remote = remoteSnapshots.get(String(note.id));
     if (!remote || Number(note.updatedAt) > Number(remote.updatedAt)) {
       mergedById.set(String(note.id), note);
@@ -548,11 +612,29 @@ async function syncNotes(input, localNotes, previousStates = {}) {
       localUpdatedAt: Number(mergedNote?.updatedAt) || snapshot.updatedAt
     };
   }
+  const retainedRemoteNames = new Set(
+    [...remoteSnapshots.values()].map((snapshot) => snapshot.remoteFileName)
+  );
+  let deduplicated = 0;
+  for (const fileName of duplicateRemoteFiles) {
+    if (retainedRemoteNames.has(fileName)) continue;
+    const response = await request(config, new URL(
+      encodeRelativeRemotePath(fileName),
+      config.rootUrl
+    ), { method: "DELETE" });
+    if (!response.ok && response.status !== 404) {
+      await ensureText(response, `删除重复便签“${fileName}”`);
+    }
+    delete nextStates[fileName];
+    deduplicated++;
+    await waitForRequestSpacing();
+  }
 
   return {
     notes: merged,
     uploaded,
     downloaded,
+    deduplicated,
     remoteFiles: files.length,
     states: nextStates,
     rootUrl: config.rootUrl.toString(),
@@ -576,5 +658,6 @@ module.exports = {
   syncNotes,
   downloadNotes,
   buildFrontmatter,
-  parseNoteFile
+  parseNoteFile,
+  stableNoteIdForFileName
 };

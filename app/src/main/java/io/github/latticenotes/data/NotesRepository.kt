@@ -19,6 +19,9 @@ import io.github.latticenotes.util.LocalImportResult
 import io.github.latticenotes.util.isImageAttachment
 import org.json.JSONObject
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.SharedFlow
+import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.io.File
@@ -30,6 +33,9 @@ class NotesRepository(
     private val context: Context,
     private val dao: NotesDao,
 ) {
+    private val _localSyncChanges = MutableSharedFlow<Unit>(extraBufferCapacity = 64)
+    val localSyncChanges: SharedFlow<Unit> = _localSyncChanges.asSharedFlow()
+
     fun observeNoteList(query: String = ""): Flow<List<NoteListItem>> =
         dao.observeNoteList(query.trim())
 
@@ -464,9 +470,11 @@ class NotesRepository(
 
     suspend fun getAllMarkdownFiles(): Map<String, String> = withContext(Dispatchers.IO) {
         val notes = dao.getAllForBackup()
-        notes.filter { it.trashed }.forEach { deleteMarkdownMirror(it.id) }
+        notes.filter { it.trashed }.forEach {
+            deleteMarkdownMirror(it.id, notifySync = false)
+        }
         notes.filterNot { it.trashed || it.syncAsBinary }
-            .forEach { writeMarkdownMirror(it.id) }
+            .forEach { writeMarkdownMirror(it.id, notifySync = false) }
         val directory = markdownDirectory()
         directory
             .walkTopDown()
@@ -579,13 +587,13 @@ class NotesRepository(
             }
             dao.upsert(document.note.copy(body = body))
             recordRemoteFileName(document.note.id, imported.fileName)
-            writeMarkdownMirror(document.note.id)
+            writeMarkdownMirror(document.note.id, notifySync = false)
         }
     }
 
     suspend fun moveToTrashFromRemote(noteId: Long) {
         dao.moveToTrash(noteId)
-        deleteMarkdownMirror(noteId)
+        deleteMarkdownMirror(noteId, notifySync = false)
     }
 
     suspend fun getBinarySyncStates(): Map<String, BinarySyncState> =
@@ -760,7 +768,10 @@ class NotesRepository(
         }.getOrDefault(attachment)
     }
 
-    private suspend fun writeMarkdownMirror(noteId: Long) {
+    private suspend fun writeMarkdownMirror(
+        noteId: Long,
+        notifySync: Boolean = true,
+    ) {
         withContext(Dispatchers.IO) {
             val note = dao.getNote(noteId) ?: return@withContext
             if (note.syncAsBinary) return@withContext
@@ -778,6 +789,7 @@ class NotesRepository(
             val file = File(directory, markdownFileName(note.id))
             file.parentFile?.mkdirs()
             file.writeText(content)
+            if (notifySync) _localSyncChanges.tryEmit(Unit)
         }
     }
 
@@ -818,13 +830,17 @@ class NotesRepository(
         writeMarkdownMirror(note.id)
     }
 
-    private suspend fun deleteMarkdownMirror(noteId: Long) {
+    private suspend fun deleteMarkdownMirror(
+        noteId: Long,
+        notifySync: Boolean = true,
+    ) {
         withContext(Dispatchers.IO) {
             File(markdownDirectory(), markdownFileName(noteId)).delete()
             val names = readRemoteFileNames()
             if (names.remove(noteId) != null) {
                 writeRemoteFileNames(names)
             }
+            if (notifySync) _localSyncChanges.tryEmit(Unit)
         }
     }
 

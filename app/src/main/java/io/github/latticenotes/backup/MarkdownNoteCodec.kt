@@ -164,7 +164,7 @@ object MarkdownNoteCodec {
         )
     }
 
-    private fun externalNoteId(sourceFileName: String): Long? {
+    internal fun externalNoteId(sourceFileName: String): Long? {
         if (sourceFileName.isBlank()) return null
         val hash = sourceFileName.lowercase().hashCode().toLong()
         return EXTERNAL_ID_BASE or (hash and 0x3FFFFFFFFFFFFFFFL)

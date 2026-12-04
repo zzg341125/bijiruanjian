@@ -23,6 +23,8 @@ const state = {
   savedEditorRange: null,
   toastTimer: null,
   webDavTimer: null,
+  webDavChangeTimer: null,
+  webDavSyncPending: false,
   webDavCooldownUntil: 0,
   updateStartupTimer: null,
   updateTimer: null,
@@ -82,6 +84,10 @@ const elements = {
 
 function uid() {
   return crypto.randomUUID();
+}
+
+function newNoteId() {
+  return String(Date.now() * 1000 + Math.floor(Math.random() * 1000));
 }
 
 function now() {
@@ -528,7 +534,7 @@ function createNote() {
   flushSave();
   const timestamp = now();
   const note = {
-    id: uid(),
+    id: newNoteId(),
     title: "",
     bodyMarkdown: "",
     bodyText: "",
@@ -569,7 +575,7 @@ function scheduleSave() {
   }, 450);
 }
 
-async function flushSave() {
+async function flushSave({ triggerSync = true } = {}) {
   const note = currentNote();
   if (note && !note.trashed) {
     note.title = elements.noteTitle.value;
@@ -580,6 +586,26 @@ async function flushSave() {
   state.saveTimer = null;
   await window.quyang.saveData(state.data);
   elements.saveState.textContent = "已保存";
+  if (triggerSync) scheduleWebDavSync();
+}
+
+function scheduleWebDavSync() {
+  if (
+    !state.data.settings.webDavAutoSync ||
+    !state.data.settings.webDavUrl?.trim() ||
+    Date.now() < state.webDavCooldownUntil
+  ) {
+    return;
+  }
+  if (state.syncing) {
+    state.webDavSyncPending = true;
+    return;
+  }
+  clearTimeout(state.webDavChangeTimer);
+  state.webDavChangeTimer = setTimeout(
+    () => syncWebDav({ silent: true }),
+    1_500
+  );
 }
 
 function showToast(message) {
@@ -849,15 +875,7 @@ function clearWebDavCooldown() {
 }
 
 function mergeRemoteNotes(remoteNotes) {
-  const byId = new Map(state.data.notes.map((note) => [String(note.id), note]));
-  for (const remote of remoteNotes) {
-    normalizeNote(remote);
-    const local = byId.get(String(remote.id));
-    if (!local || remote.updatedAt >= local.updatedAt) {
-      byId.set(String(remote.id), remote);
-    }
-  }
-  state.data.notes = [...byId.values()];
+  state.data.notes = remoteNotes.map(normalizeNote);
   if (state.selectedId && !state.data.notes.some((note) => note.id === state.selectedId)) {
     state.selectedId = state.data.notes[0]?.id || null;
   }
@@ -886,7 +904,7 @@ async function syncWebDav({ silent = false } = {}) {
   elements.webDavSyncButton.textContent = "同步中…";
   updateWebDavStatus("正在比较本地与远端便签…");
   try {
-    await flushSave();
+    await flushSave({ triggerSync: false });
     const result = unwrapWebDavResponse(await window.quyang.syncWebDav(
       webDavConfig(),
       state.data.notes,
@@ -896,14 +914,16 @@ async function syncWebDav({ silent = false } = {}) {
     state.data.settings.lastWebDavSync = result.syncedAt;
     state.data.settings.webDavSyncStates = result.states || {};
     clearWebDavCooldown();
-    await flushSave();
+    await flushSave({ triggerSync: false });
     render();
     const time = new Date(result.syncedAt).toLocaleTimeString("zh-CN", {
       hour: "2-digit",
       minute: "2-digit"
     });
     updateWebDavStatus(
-      `同步成功 · ${time} · 远端 ${result.remoteFiles || 0} 篇 · 下载 ${result.downloaded || 0} 篇`
+      `同步成功 · ${time} · 远端 ${result.remoteFiles || 0} 篇 · ` +
+      `上传 ${result.uploaded || 0} 篇 · 下载 ${result.downloaded || 0} 篇` +
+      (result.deduplicated ? ` · 清理重复 ${result.deduplicated} 个` : "")
     );
     if (!silent) showToast("WebDAV 同步成功");
   } catch (error) {
@@ -911,12 +931,16 @@ async function syncWebDav({ silent = false } = {}) {
     const message = webDavCooldownMessage(error);
     updateWebDavStatus(`同步失败：${message}`);
     if (!silent) showToast(`同步失败：${message}`);
-    await flushSave();
+    await flushSave({ triggerSync: false });
   } finally {
     state.syncing = false;
     elements.webDavTestButton.disabled = false;
     elements.webDavSyncButton.disabled = false;
     elements.webDavSyncButton.textContent = "立即同步";
+    if (state.webDavSyncPending) {
+      state.webDavSyncPending = false;
+      scheduleWebDavSync();
+    }
   }
 }
 
@@ -931,6 +955,7 @@ function restartAutoSync() {
       () => syncWebDav({ silent: true }),
       10 * 60_000
     );
+    scheduleWebDavSync();
   }
 }
 
