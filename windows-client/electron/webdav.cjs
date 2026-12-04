@@ -1,6 +1,6 @@
 const crypto = require("node:crypto");
 
-const USER_AGENT = "QuyangNotes-Windows/0.11.36";
+const USER_AGENT = "QuyangNotes-Windows/0.11.37";
 const SYNC_INTERVAL_MILLIS = 10 * 60_000;
 const REQUEST_SPACING_MILLIS = 250;
 const TRAFFIC_QUOTA_COOLDOWN_MILLIS = 6 * 60 * 60_000;
@@ -504,7 +504,13 @@ async function syncNotes(input, localNotes, previousStates = {}) {
     }
   }
   normalizedLocalNotes.push(...localById.values());
+  const activeLocalNotes = normalizedLocalNotes.filter((note) => !note.trashed);
   const localByRemoteName = new Map(
+    activeLocalNotes
+      .filter((note) => note.remoteFileName)
+      .map((note) => [note.remoteFileName, note])
+  );
+  const allLocalByRemoteName = new Map(
     normalizedLocalNotes
       .filter((note) => note.remoteFileName)
       .map((note) => [note.remoteFileName, note])
@@ -516,6 +522,29 @@ async function syncNotes(input, localNotes, previousStates = {}) {
   );
   const remoteSnapshots = new Map();
   const duplicateRemoteFiles = new Set();
+  const remoteNamesToDelete = new Set();
+  const remoteFilesByName = new Map(
+    files.map((file) => [file.fileName, file])
+  );
+  for (const note of normalizedLocalNotes) {
+    if (
+      note.trashed &&
+      note.remoteFileName &&
+      remoteFilesByName.has(note.remoteFileName)
+    ) {
+      remoteNamesToDelete.add(note.remoteFileName);
+    }
+  }
+  for (const [fileName, state] of Object.entries(previousStates || {})) {
+    const remote = remoteFilesByName.get(fileName);
+    if (
+      remote &&
+      !allLocalByRemoteName.has(fileName) &&
+      state?.fingerprint === remote.fingerprint
+    ) {
+      remoteNamesToDelete.add(fileName);
+    }
+  }
   let downloaded = 0;
 
   function snapshotRank(snapshot) {
@@ -551,6 +580,7 @@ async function syncNotes(input, localNotes, previousStates = {}) {
   }
 
   for (const file of files) {
+    if (remoteNamesToDelete.has(file.fileName)) continue;
     const local = localByRemoteName.get(file.fileName);
     const state = previousStates?.[file.fileName];
     if (
@@ -590,10 +620,37 @@ async function syncNotes(input, localNotes, previousStates = {}) {
     await waitForRequestSpacing();
   }
 
+  const remoteDeletedLocalNotes = new Map();
+  for (const note of activeLocalNotes) {
+    const fileName = note.remoteFileName;
+    if (!fileName || remoteFilesByName.has(fileName)) continue;
+    const state = previousStates?.[fileName];
+    if (!state) continue;
+    const localUnchanged = state.syncedContentHash
+      ? state.syncedContentHash === noteContentHash(note)
+      : Number(state.localUpdatedAt) === Number(note.updatedAt);
+    if (!localUnchanged) continue;
+    remoteDeletedLocalNotes.set(String(note.id), {
+      ...note,
+      trashed: true,
+      deletedAt: Date.now(),
+      updatedAt: Date.now()
+    });
+  }
+
   const mergedById = new Map();
   const notesToUpload = [];
 
   for (const note of normalizedLocalNotes) {
+    const remoteDeleted = remoteDeletedLocalNotes.get(String(note.id));
+    if (remoteDeleted) {
+      mergedById.set(String(note.id), remoteDeleted);
+      continue;
+    }
+    if (note.trashed) {
+      mergedById.set(String(note.id), note);
+      continue;
+    }
     const remote = remoteSnapshots.get(String(note.id));
     if (!remote || Number(note.updatedAt) > Number(remote.updatedAt)) {
       mergedById.set(String(note.id), note);
@@ -611,6 +668,14 @@ async function syncNotes(input, localNotes, previousStates = {}) {
   const merged = [...mergedById.values()];
   let uploaded = 0;
   const nextStates = { ...(previousStates || {}) };
+  for (const note of normalizedLocalNotes) {
+    if (note.trashed && note.remoteFileName) {
+      delete nextStates[note.remoteFileName];
+    }
+  }
+  for (const note of remoteDeletedLocalNotes.values()) {
+    if (note.remoteFileName) delete nextStates[note.remoteFileName];
+  }
   for (const note of notesToUpload) {
     const snapshot = remoteSnapshots.get(String(note.id));
     const remoteFileName = note.remoteFileName ||
@@ -640,7 +705,12 @@ async function syncNotes(input, localNotes, previousStates = {}) {
     [...remoteSnapshots.values()].map((snapshot) => snapshot.remoteFileName)
   );
   let deduplicated = 0;
-  for (const fileName of duplicateRemoteFiles) {
+  let deletedRemote = 0;
+  const namesToDelete = new Set([
+    ...duplicateRemoteFiles,
+    ...remoteNamesToDelete
+  ]);
+  for (const fileName of namesToDelete) {
     if (retainedRemoteNames.has(fileName)) continue;
     const response = await request(config, new URL(
       encodeRelativeRemotePath(fileName),
@@ -650,7 +720,11 @@ async function syncNotes(input, localNotes, previousStates = {}) {
       await ensureText(response, `删除重复便签“${fileName}”`);
     }
     delete nextStates[fileName];
-    deduplicated++;
+    if (remoteNamesToDelete.has(fileName)) {
+      deletedRemote++;
+    } else {
+      deduplicated++;
+    }
     await waitForRequestSpacing();
   }
 
@@ -658,6 +732,8 @@ async function syncNotes(input, localNotes, previousStates = {}) {
     notes: merged,
     uploaded,
     downloaded,
+    deletedRemote,
+    trashedLocal: remoteDeletedLocalNotes.size,
     deduplicated,
     remoteFiles: files.length,
     states: nextStates,

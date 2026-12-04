@@ -923,6 +923,8 @@ async function syncWebDav({ silent = false } = {}) {
     updateWebDavStatus(
       `同步成功 · ${time} · 远端 ${result.remoteFiles || 0} 篇 · ` +
       `上传 ${result.uploaded || 0} 篇 · 下载 ${result.downloaded || 0} 篇` +
+      (result.deletedRemote ? ` · 删除远端 ${result.deletedRemote} 个` : "") +
+      (result.trashedLocal ? ` · 移入回收站 ${result.trashedLocal} 个` : "") +
       (result.deduplicated ? ` · 清理重复 ${result.deduplicated} 个` : "")
     );
     if (!silent) showToast("WebDAV 同步成功");

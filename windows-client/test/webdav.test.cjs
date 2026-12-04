@@ -245,6 +245,137 @@ test("downloads matching fingerprints when the stored content hash is missing", 
   }
 });
 
+test("deleting a local note removes the remote file but keeps a trash record", async () => {
+  const fileName = "准备删除的便签.md";
+  let deleteCount = 0;
+  let getCount = 0;
+  const server = http.createServer((request, response) => {
+    if (request.method === "MKCOL") {
+      response.writeHead(405).end();
+      return;
+    }
+    if (request.method === "PROPFIND") {
+      response.writeHead(207, { "Content-Type": "application/xml; charset=utf-8" }).end(`
+        <d:multistatus xmlns:d="DAV:">
+          <d:response><d:href>/notes/</d:href></d:response>
+          <d:response>
+            <d:href>/notes/${encodeURIComponent(fileName)}</d:href>
+            <d:propstat><d:prop><d:resourcetype/><d:getetag>"delete-me"</d:getetag></d:prop></d:propstat>
+          </d:response>
+        </d:multistatus>
+      `);
+      return;
+    }
+    if (request.method === "GET") {
+      getCount++;
+      response.writeHead(500).end();
+      return;
+    }
+    if (request.method === "DELETE") {
+      deleteCount++;
+      response.writeHead(204).end();
+      return;
+    }
+    response.writeHead(404).end();
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  try {
+    const { port } = server.address();
+    const result = await syncNotes(
+      { fileUrl: `http://127.0.0.1:${port}/notes/`, username: "u", password: "p" },
+      [{
+        id: "42",
+        remoteFileName: fileName,
+        title: "准备删除的便签",
+        bodyMarkdown: "正文",
+        bodyText: "正文",
+        createdAt: 1000,
+        updatedAt: 2000,
+        deletedAt: 3000,
+        starred: false,
+        pinned: false,
+        trashed: true,
+        folderId: null,
+        attachments: []
+      }],
+      {
+        [fileName]: {
+          fingerprint: "\"delete-me\"",
+          remoteUpdatedAt: 2000,
+          localUpdatedAt: 2000
+        }
+      }
+    );
+
+    assert.equal(getCount, 0);
+    assert.equal(deleteCount, 1);
+    assert.equal(result.deletedRemote, 1);
+    assert.equal(result.notes.length, 1);
+    assert.equal(result.notes[0].trashed, true);
+    assert.equal(result.states[fileName], undefined);
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+  }
+});
+
+test("remote deletion moves an unchanged local note to trash without re-uploading", async () => {
+  const fileName = "Android已删除.md";
+  let putCount = 0;
+  const server = http.createServer((request, response) => {
+    if (request.method === "MKCOL") {
+      response.writeHead(405).end();
+      return;
+    }
+    if (request.method === "PROPFIND") {
+      response.writeHead(207, { "Content-Type": "application/xml; charset=utf-8" }).end(`
+        <d:multistatus xmlns:d="DAV:">
+          <d:response><d:href>/notes/</d:href></d:response>
+        </d:multistatus>
+      `);
+      return;
+    }
+    if (request.method === "PUT") putCount++;
+    response.writeHead(201).end();
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  try {
+    const { port } = server.address();
+    const result = await syncNotes(
+      { fileUrl: `http://127.0.0.1:${port}/notes/`, username: "u", password: "p" },
+      [{
+        id: "42",
+        remoteFileName: fileName,
+        title: "Android已删除",
+        bodyMarkdown: "正文",
+        bodyText: "正文",
+        createdAt: 1000,
+        updatedAt: 2000,
+        starred: false,
+        pinned: false,
+        trashed: false,
+        folderId: null,
+        attachments: []
+      }],
+      {
+        [fileName]: {
+          fingerprint: "\"previous\"",
+          remoteUpdatedAt: 2000,
+          localUpdatedAt: 2000
+        }
+      }
+    );
+
+    assert.equal(putCount, 0);
+    assert.equal(result.trashedLocal, 1);
+    assert.equal(result.states[fileName], undefined);
+    assert.equal(result.notes.length, 1);
+    assert.equal(result.notes[0].trashed, true);
+    assert.ok(result.notes[0].deletedAt);
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+  }
+});
+
 test("removes duplicate remote files that represent the same note", async () => {
   let deleteCount = 0;
   const server = http.createServer((request, response) => {
