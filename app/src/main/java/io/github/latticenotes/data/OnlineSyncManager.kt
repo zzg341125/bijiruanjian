@@ -51,6 +51,7 @@ object OnlineSyncManager {
         _events.tryEmit(SyncEvent.Started)
         val result = withContext(Dispatchers.IO) {
             runCatching {
+                repository.repairLegacyYamlFrontmatterBodies()
                 val client = WebDavClient(
                     WebDavConfig(
                         fileUrl = settings.webDavUrl,

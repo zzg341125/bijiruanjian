@@ -14,6 +14,10 @@ object MarkdownNoteCodec {
         """\A<!-- quyang-note\n(.*?)\n-->\r?\n?""",
         RegexOption.DOT_MATCHES_ALL,
     )
+    private val yamlHeaderPattern = Regex(
+        """\A---\r?\n(.*?)\r?\n---(?:\r?\n|$)""",
+        RegexOption.DOT_MATCHES_ALL,
+    )
     private val embeddedDataPattern = Regex(
         """(!)?\[([^\]]*)]\(data:([^;)]+);base64,([^)]+)\)""",
     )
@@ -109,7 +113,13 @@ object MarkdownNoteCodec {
     }
 
     fun decode(markdown: String, sourceFileName: String = ""): DecodedMarkdownNote? {
-        val header = headerPattern.find(markdown)
+        val normalized = markdown.removePrefix("\uFEFF")
+        yamlHeaderPattern.find(normalized)?.let { yamlHeader ->
+            decodeYamlFrontmatter(yamlHeader, normalized, sourceFileName)?.let {
+                return it
+            }
+        }
+        val header = headerPattern.find(normalized)
         val metadata = header?.groupValues?.get(1)
             .orEmpty()
             .lineSequence()
@@ -125,9 +135,9 @@ object MarkdownNoteCodec {
             ?: return null
         val title = decodeValue(metadata["title"].orEmpty())
         var body = if (header != null) {
-            markdown.substring(header.range.last + 1).trimStart('\r', '\n')
+            normalized.substring(header.range.last + 1).trimStart('\r', '\n')
         } else {
-            markdown.trimStart('\r', '\n')
+            normalized.trimStart('\r', '\n')
         }
         if (body.startsWith("# ")) {
             body = body.substringAfter('\n', "").trimStart('\r', '\n')
@@ -161,6 +171,67 @@ object MarkdownNoteCodec {
             embeddedAttachments = embeddedAttachments(body),
             folderName = decodeValue(metadata["folder-name"].orEmpty()).ifBlank { null },
             folderColor = metadata["folder-color"]?.toLongOrNull() ?: 0xFF305C4A,
+        )
+    }
+
+    private fun decodeYamlFrontmatter(
+        header: MatchResult,
+        markdown: String,
+        sourceFileName: String,
+    ): DecodedMarkdownNote? {
+        val metadata = header.groupValues[1]
+            .lineSequence()
+            .mapNotNull { line ->
+                val separator = line.indexOf(": ")
+                if (separator <= 0) null else {
+                    line.substring(0, separator) to line.substring(separator + 2)
+                }
+            }
+            .toMap()
+        val id = unquoteYaml(metadata["id"]).toLongOrNull()
+            ?: externalNoteId(sourceFileName)
+            ?: return null
+        val plainBody = markdown.substring(header.range.last + 1)
+            .trimStart('\r', '\n')
+        val encodedBody = metadata["bodyMarkdownBase64"].orEmpty()
+        var body = if (encodedBody.isNotBlank()) {
+            runCatching {
+                String(Base64.getDecoder().decode(encodedBody), Charsets.UTF_8)
+            }.getOrDefault(plainBody).trim()
+        } else {
+            plainBody.trim()
+        }
+        val title = unquoteYaml(metadata["title"])
+            .ifBlank {
+                sourceFileName
+                    .substringAfterLast('/')
+                    .substringBeforeLast('.')
+                    .ifBlank { "Markdown 记事" }
+            }
+        if (body.startsWith("# ")) {
+            body = body.substringAfter('\n', "").trimStart('\r', '\n')
+        }
+        val note = NoteEntity(
+            id = id,
+            title = title,
+            body = body,
+            format = NoteFormat.MARKDOWN.name,
+            folderId = unquoteYaml(metadata["folderId"]).toLongOrNull(),
+            tags = "",
+            color = 0xFFF8F4EA,
+            pinned = unquoteYaml(metadata["pinned"]).toBoolean(),
+            starred = unquoteYaml(metadata["starred"]).toBoolean(),
+            trashed = unquoteYaml(metadata["trashed"]).toBoolean(),
+            createdAt = unquoteYaml(metadata["createdAt"]).toLongOrNull()
+                ?: System.currentTimeMillis(),
+            updatedAt = unquoteYaml(metadata["updatedAt"]).toLongOrNull()
+                ?: System.currentTimeMillis(),
+        )
+        return DecodedMarkdownNote(
+            note = note,
+            embeddedAttachments = embeddedAttachments(body),
+            folderName = null,
+            folderColor = 0xFF305C4A,
         )
     }
 
@@ -209,6 +280,14 @@ object MarkdownNoteCodec {
     private fun decodeValue(value: String): String = runCatching {
         String(Base64.getUrlDecoder().decode(value), Charsets.UTF_8)
     }.getOrDefault(value)
+
+    private fun unquoteYaml(value: String?): String {
+        val text = value?.trim().orEmpty()
+        if (text.length < 2 || !text.startsWith('"') || !text.endsWith('"')) return text
+        return text.substring(1, text.length - 1)
+            .replace("\\\"", "\"")
+            .replace("\\\\", "\\")
+    }
 }
 
 data class DecodedMarkdownNote(

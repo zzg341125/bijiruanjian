@@ -37,6 +37,7 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.RadioButton
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Slider
+import androidx.compose.material3.SnackbarDuration
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Surface
@@ -44,6 +45,7 @@ import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -105,6 +107,30 @@ fun SettingsScreen(
     var importPasswordDialog by remember { mutableStateOf(false) }
     var checkingUpdate by remember { mutableStateOf(false) }
     var availableUpdate by remember { mutableStateOf<AppUpdate?>(null) }
+
+    LaunchedEffect(Unit) {
+        OnlineSyncManager.events.collect { event ->
+            snackbar.currentSnackbarData?.dismiss()
+            when (event) {
+                OnlineSyncManager.SyncEvent.Started -> {
+                    snackbar.showSnackbar(
+                        message = "正在同步 WebDAV…",
+                        duration = SnackbarDuration.Short,
+                    )
+                }
+                is OnlineSyncManager.SyncEvent.Finished -> {
+                    snackbar.showSnackbar(
+                        message = event.message,
+                        duration = if (event.successful) {
+                            SnackbarDuration.Short
+                        } else {
+                            SnackbarDuration.Long
+                        },
+                    )
+                }
+            }
+        }
+    }
 
     val exportBackupLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.CreateDocument("application/octet-stream"),

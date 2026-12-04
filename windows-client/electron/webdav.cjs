@@ -1,6 +1,6 @@
 const crypto = require("node:crypto");
 
-const USER_AGENT = "QuyangNotes-Windows/0.11.34";
+const USER_AGENT = "QuyangNotes-Windows/0.11.35";
 const SYNC_INTERVAL_MILLIS = 10 * 60_000;
 const REQUEST_SPACING_MILLIS = 250;
 const TRAFFIC_QUOTA_COOLDOWN_MILLIS = 6 * 60 * 60_000;

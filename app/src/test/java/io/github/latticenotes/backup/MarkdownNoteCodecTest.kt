@@ -9,6 +9,7 @@ import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.util.Base64
 
 class MarkdownNoteCodecTest {
     @Test
@@ -17,6 +18,38 @@ class MarkdownNoteCodecTest {
             4_611_686_018_902_050_693L,
             MarkdownNoteCodec.externalNoteId("note-windows-uuid.md"),
         )
+    }
+
+    @Test
+    fun decodesWindowsYamlFrontmatterWithoutLeakingItIntoBody() {
+        val body = "网盘搜索\n\nhttps://example.com/search"
+        val encodedBody = Base64.getEncoder()
+            .encodeToString(body.toByteArray(Charsets.UTF_8))
+        val markdown = listOf(
+            "---",
+            "id: 9223372036707439359",
+            "title: \"网盘搜索引擎\"",
+            "createdAt: 1794368064745",
+            "updatedAt: 1795216728783",
+            "starred: true",
+            "pinned: false",
+            "trashed: false",
+            "folderId: null",
+            "bodyMarkdownBase64: $encodedBody",
+            "---",
+            "",
+            body,
+        ).joinToString("\n")
+
+        val decoded = MarkdownNoteCodec.decode(markdown, "网盘搜索引擎.md")
+
+        assertNotNull(decoded)
+        assertEquals("网盘搜索引擎", decoded!!.note.title)
+        assertEquals(body, decoded.note.body)
+        assertEquals(9_223_372_036_707_439_359L, decoded.note.id)
+        assertEquals(1_795_216_728_783L, decoded.note.updatedAt)
+        assertTrue(decoded.note.starred)
+        assertFalse(decoded.note.body.contains("bodyMarkdownBase64"))
     }
 
     @Test

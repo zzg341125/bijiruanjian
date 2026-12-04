@@ -468,6 +468,32 @@ class NotesRepository(
     suspend fun getAttachmentsForExport(noteId: Long): List<AttachmentEntity> =
         dao.getAttachments(noteId).map(::withEmbeddedData)
 
+    suspend fun repairLegacyYamlFrontmatterBodies(): Int = withContext(Dispatchers.IO) {
+        val preferences = context.getSharedPreferences("maintenance", Context.MODE_PRIVATE)
+        if (preferences.getBoolean(LEGACY_YAML_REPAIRED, false)) return@withContext 0
+        var repaired = 0
+        for (header in dao.getAllNoteHeaders()) {
+            val note = loadNoteWithBody(header.id) ?: continue
+            if (!LEGACY_YAML_BODY.containsMatchIn(note.body)) continue
+            val decoded = MarkdownNoteCodec.decode(
+                note.body,
+                MarkdownNoteCodec.fileName(note.id),
+            ) ?: continue
+            if (decoded.note.body == note.body) continue
+            dao.upsert(
+                note.copy(
+                    title = note.title.ifBlank { decoded.note.title },
+                    body = decoded.note.body,
+                    format = NoteFormat.MARKDOWN.name,
+                ),
+            )
+            writeMarkdownMirror(note.id, notifySync = false)
+            repaired++
+        }
+        preferences.edit().putBoolean(LEGACY_YAML_REPAIRED, true).apply()
+        repaired
+    }
+
     suspend fun getAllMarkdownFiles(): Map<String, String> = withContext(Dispatchers.IO) {
         val headers = dao.getAllNoteHeaders()
         headers.filter { it.trashed }.forEach {
@@ -1007,6 +1033,10 @@ class NotesRepository(
         private const val REMOTE_FILE_NAMES = ".remote-file-names"
         private const val SYNC_STATE_FILE = ".sync-state"
         private const val BINARY_SYNC_STATE_FILE = ".binary-sync-state"
+        private const val LEGACY_YAML_REPAIRED = "legacy_yaml_frontmatter_repaired_v1"
+        private val LEGACY_YAML_BODY = Regex(
+            """\A---\r?\n[\s\S]*?\nbodyMarkdownBase64:""",
+        )
     }
 }
 
