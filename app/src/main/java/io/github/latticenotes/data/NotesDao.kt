@@ -79,8 +79,30 @@ interface NotesDao {
     @Query("DELETE FROM notes")
     suspend fun deleteAll()
 
-    @Query("SELECT * FROM notes")
-    suspend fun getAllForBackup(): List<NoteEntity>
+    @Query(
+        """
+        SELECT id, title, format, folderId, tags, color, pinned, starred, trashed,
+               createdAt, updatedAt, deletedAt, reminderAt, syncAsBinary
+        FROM notes
+        """,
+    )
+    suspend fun getAllNoteHeaders(): List<NoteHeader>
+
+    @Query(
+        """
+        SELECT id, title, format, folderId, tags, color, pinned, starred, trashed,
+               createdAt, updatedAt, deletedAt, reminderAt, syncAsBinary
+        FROM notes
+        WHERE id = :id
+        """,
+    )
+    suspend fun getNoteHeader(id: Long): NoteHeader?
+
+    @Query("SELECT length(body) FROM notes WHERE id = :id")
+    suspend fun getNoteBodyLength(id: Long): Long?
+
+    @Query("SELECT substr(body, :offset + 1, :length) FROM notes WHERE id = :id")
+    suspend fun getNoteBodyChunk(id: Long, offset: Long, length: Int): String?
 
     @Query("SELECT * FROM folders ORDER BY createdAt ASC")
     fun observeFolders(): Flow<List<FolderEntity>>

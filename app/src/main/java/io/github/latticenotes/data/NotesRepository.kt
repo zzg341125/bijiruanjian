@@ -149,13 +149,13 @@ class NotesRepository(
     suspend fun updateFolder(id: Long, name: String, color: Long) =
         run {
             dao.updateFolder(id, name, color)
-            dao.getAllForBackup().filter { it.folderId == id }.forEach {
+            dao.getAllNoteHeaders().filter { it.folderId == id }.forEach {
                 writeMarkdownMirror(it.id)
             }
         }
 
     suspend fun deleteFolder(id: Long, deleteNotes: Boolean) {
-        val affectedNoteIds = dao.getAllForBackup()
+        val affectedNoteIds = dao.getAllNoteHeaders()
             .filter { it.folderId == id }
             .map { it.id }
         if (deleteNotes) {
@@ -426,7 +426,7 @@ class NotesRepository(
     }
 
     suspend fun getAllForBackup(): BackupPayload = BackupPayload(
-        notes = dao.getAllForBackup(),
+        notes = loadAllNotesForBackup(),
         folders = dao.getFoldersForBackup(),
         attachments = dao.getAllAttachmentsForBackup().map(::withEmbeddedData),
     )
@@ -440,7 +440,7 @@ class NotesRepository(
     }
 
     suspend fun mergeBackup(payload: BackupPayload) {
-        val localNotes = dao.getAllForBackup().associateBy { it.id }
+        val localNotes = loadAllNotesForBackup().associateBy { it.id }
         payload.notes.forEach { remote ->
             val local = localNotes[remote.id]
             if (local == null || remote.updatedAt > local.updatedAt) {
@@ -456,7 +456,7 @@ class NotesRepository(
         val existingAttachments = dao.getAllAttachmentsForBackup()
             .map { "${it.noteId}:${it.name}" }
             .toSet()
-        val mergedNoteIds = dao.getAllForBackup().map { it.id }.toSet()
+        val mergedNoteIds = dao.getAllNoteHeaders().map { it.id }.toSet()
         payload.attachments
             .filter { it.noteId in mergedNoteIds }
             .filter { "${it.noteId}:${it.name}" !in existingAttachments }
@@ -469,11 +469,11 @@ class NotesRepository(
         dao.getAttachments(noteId).map(::withEmbeddedData)
 
     suspend fun getAllMarkdownFiles(): Map<String, String> = withContext(Dispatchers.IO) {
-        val notes = dao.getAllForBackup()
-        notes.filter { it.trashed }.forEach {
+        val headers = dao.getAllNoteHeaders()
+        headers.filter { it.trashed }.forEach {
             deleteMarkdownMirror(it.id, notifySync = false)
         }
-        notes.filterNot { it.trashed || it.syncAsBinary }
+        headers.filterNot { it.trashed || it.syncAsBinary }
             .forEach { writeMarkdownMirror(it.id, notifySync = false) }
         val directory = markdownDirectory()
         directory
@@ -768,12 +768,29 @@ class NotesRepository(
         }.getOrDefault(attachment)
     }
 
+    private suspend fun loadAllNotesForBackup(): List<NoteEntity> =
+        withContext(Dispatchers.IO) {
+            dao.getAllNoteHeaders().mapNotNull { header ->
+                loadNoteWithBody(header.id)
+            }
+        }
+
+    private suspend fun loadNoteWithBody(noteId: Long): NoteEntity? =
+        withContext(Dispatchers.IO) {
+            val header = dao.getNoteHeader(noteId) ?: return@withContext null
+            val bodyLength = dao.getNoteBodyLength(noteId) ?: 0L
+            val body = readChunkedText(bodyLength) { offset, length ->
+                dao.getNoteBodyChunk(noteId, offset, length)
+            }
+            header.withBody(body)
+        }
+
     private suspend fun writeMarkdownMirror(
         noteId: Long,
         notifySync: Boolean = true,
     ) {
         withContext(Dispatchers.IO) {
-            val note = dao.getNote(noteId) ?: return@withContext
+            val note = loadNoteWithBody(noteId) ?: return@withContext
             if (note.syncAsBinary) return@withContext
             val mappedName = readRemoteFileNames()[note.id]
             val legacyFile = File(markdownDirectory(), MarkdownNoteCodec.fileName(note.id))
@@ -853,7 +870,7 @@ class NotesRepository(
 
         val directory = markdownDirectory().apply { mkdirs() }
         val legacyName = MarkdownNoteCodec.fileName(noteId)
-        val note = dao.getNote(noteId)
+        val note = dao.getNoteHeader(noteId)
         val legacyFile = File(directory, legacyName)
         if (legacyFile.isFile && note?.title.isNullOrBlank()) {
             names[noteId] = legacyName
@@ -1009,3 +1026,24 @@ data class BinarySyncState(
     val remoteFingerprint: String,
     val localHash: String,
 )
+
+private const val NOTE_BODY_CHUNK_CHARS = 128 * 1024
+
+internal suspend fun readChunkedText(
+    length: Long,
+    chunkSize: Int = NOTE_BODY_CHUNK_CHARS,
+    readChunk: suspend (offset: Long, requestedLength: Int) -> String?,
+): String {
+    require(chunkSize > 0)
+    if (length <= 0) return ""
+    val result = StringBuilder()
+    var offset = 0L
+    while (offset < length) {
+        val requested = minOf(chunkSize.toLong(), length - offset).toInt()
+        val chunk = readChunk(offset, requested) ?: break
+        if (chunk.isEmpty()) break
+        result.append(chunk)
+        offset += chunk.codePointCount(0, chunk.length).toLong()
+    }
+    return result.toString()
+}

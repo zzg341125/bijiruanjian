@@ -31,6 +31,41 @@ data class NoteEntity(
     val syncAsBinary: Boolean = false,
 )
 
+data class NoteHeader(
+    val id: Long,
+    val title: String,
+    val format: String,
+    val folderId: Long?,
+    val tags: String,
+    val color: Long,
+    val pinned: Boolean,
+    val starred: Boolean,
+    val trashed: Boolean,
+    val createdAt: Long,
+    val updatedAt: Long,
+    val deletedAt: Long?,
+    val reminderAt: Long?,
+    val syncAsBinary: Boolean,
+) {
+    fun withBody(body: String): NoteEntity = NoteEntity(
+        id = id,
+        title = title,
+        body = body,
+        format = format,
+        folderId = folderId,
+        tags = tags,
+        color = color,
+        pinned = pinned,
+        starred = starred,
+        trashed = trashed,
+        createdAt = createdAt,
+        updatedAt = updatedAt,
+        deletedAt = deletedAt,
+        reminderAt = reminderAt,
+        syncAsBinary = syncAsBinary,
+    )
+}
+
 data class NoteListItem(
     val id: Long,
     val title: String,
