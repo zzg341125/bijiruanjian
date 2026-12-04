@@ -2,6 +2,7 @@ const assert = require("node:assert/strict");
 const http = require("node:http");
 const { test } = require("node:test");
 const {
+  deduplicateLocalNotes,
   parseNoteFile,
   stableNoteIdForFileName,
   syncNotes
@@ -65,6 +66,39 @@ test("uses the same stable numeric ID as Android for external files", () => {
     stableNoteIdForFileName("旧笔记.md"),
     "9223372036478030882"
   );
+});
+
+test("deduplicates notes that share the same title", () => {
+  const result = deduplicateLocalNotes([
+    {
+      id: "1",
+      title: "同名便签",
+      remoteFileName: "同名便签.md",
+      bodyMarkdown: "旧正文",
+      updatedAt: 1000,
+      trashed: false
+    },
+    {
+      id: "2",
+      title: "同名便签",
+      remoteFileName: "同名便签.md",
+      bodyMarkdown: "新正文",
+      updatedAt: 2000,
+      trashed: false
+    },
+    {
+      id: "3",
+      title: "同名便签",
+      remoteFileName: "另一个文件.md",
+      bodyMarkdown: "不同文件",
+      updatedAt: 1500,
+      trashed: false
+    }
+  ]);
+
+  assert.equal(result.length, 1);
+  assert.equal(result[0].id, "2");
+  assert.equal(result[0].remoteFileName, "同名便签.md");
 });
 
 test("normalizes Windows UUID notes to the same ID used by Android", async () => {
@@ -438,6 +472,73 @@ test("removes duplicate remote files that represent the same note", async () => 
     assert.equal(result.notes.length, 1);
     assert.equal(result.notes[0].remoteFileName, "note-42.md");
     assert.equal(result.remoteFiles, 2);
+    assert.equal(deleteCount, 1);
+    assert.equal(result.deduplicated, 1);
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+  }
+});
+
+test("keeps only the newest remote file when titles are identical", async () => {
+  let deleteCount = 0;
+  const server = http.createServer((request, response) => {
+    if (request.method === "MKCOL") {
+      response.writeHead(405).end();
+      return;
+    }
+    if (request.method === "PROPFIND") {
+      response.writeHead(207, { "Content-Type": "application/xml; charset=utf-8" }).end(`
+        <d:multistatus xmlns:d="DAV:">
+          <d:response><d:href>/notes/</d:href></d:response>
+          <d:response>
+            <d:href>/notes/旧同名.md</d:href>
+            <d:propstat><d:prop><d:resourcetype/><d:getetag>"old"</d:getetag></d:prop></d:propstat>
+          </d:response>
+          <d:response>
+            <d:href>/notes/新同名.md</d:href>
+            <d:propstat><d:prop><d:resourcetype/><d:getetag>"new"</d:getetag></d:prop></d:propstat>
+          </d:response>
+        </d:multistatus>
+      `);
+      return;
+    }
+    if (request.method === "GET") {
+      const newer = decodeURIComponent(request.url).includes("新同名");
+      response.writeHead(200, { "Content-Type": "text/markdown" }).end([
+        "<!-- quyang-note",
+        "version=1",
+        `id=${newer ? "42" : "41"}`,
+        `title=${encodedTitle("同名便签")}`,
+        "created-at=1000",
+        `updated-at=${newer ? "2000" : "1500"}`,
+        "trashed=false",
+        "-->",
+        "",
+        "# 同名便签",
+        "",
+        newer ? "新正文" : "旧正文"
+      ].join("\n"));
+      return;
+    }
+    if (request.method === "DELETE") {
+      deleteCount++;
+      response.writeHead(204).end();
+      return;
+    }
+    response.writeHead(404).end();
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  try {
+    const { port } = server.address();
+    const result = await syncNotes(
+      { fileUrl: `http://127.0.0.1:${port}/notes/`, username: "u", password: "p" },
+      []
+    );
+
+    assert.equal(result.notes.length, 1);
+    assert.equal(result.notes[0].title, "同名便签");
+    assert.equal(result.notes[0].bodyMarkdown, "新正文");
+    assert.equal(result.notes[0].remoteFileName, "新同名.md");
     assert.equal(deleteCount, 1);
     assert.equal(result.deduplicated, 1);
   } finally {

@@ -1,6 +1,6 @@
 const crypto = require("node:crypto");
 
-const USER_AGENT = "QuyangNotes-Windows/0.11.37";
+const USER_AGENT = "QuyangNotes-Windows/0.11.38";
 const SYNC_INTERVAL_MILLIS = 10 * 60_000;
 const REQUEST_SPACING_MILLIS = 250;
 const TRAFFIC_QUOTA_COOLDOWN_MILLIS = 6 * 60 * 60_000;
@@ -198,6 +198,51 @@ function noteContentHash(note) {
     tags: String(note?.tags || "")
   });
   return crypto.createHash("sha256").update(content, "utf8").digest("hex");
+}
+
+function deduplicateLocalNotes(notes) {
+  const result = [];
+  const noteIndexes = new Map();
+  for (const note of notes || []) {
+    const remoteFileName = String(note?.remoteFileName || "");
+    const title = String(note?.title || "").trim().toLocaleLowerCase();
+    const key = title
+      ? `title:${title}`
+      : remoteFileName
+        ? `remote:${remoteFileName}`
+        : "";
+    if (!key) {
+      result.push(note);
+      continue;
+    }
+    const existingIndex = noteIndexes.get(key);
+    if (existingIndex == null) {
+      noteIndexes.set(key, result.length);
+      result.push(note);
+      continue;
+    }
+    const existing = result[existingIndex];
+    const existingUpdatedAt = Number(existing?.updatedAt) || 0;
+    const noteUpdatedAt = Number(note?.updatedAt) || 0;
+    const existingBodyLength = String(existing?.bodyMarkdown || "").length;
+    const noteBodyLength = String(note?.bodyMarkdown || "").length;
+    if (
+      noteUpdatedAt > existingUpdatedAt ||
+      (
+        noteUpdatedAt === existingUpdatedAt &&
+        noteBodyLength > existingBodyLength
+      ) ||
+      (
+        noteUpdatedAt === existingUpdatedAt &&
+        noteBodyLength === existingBodyLength &&
+        Boolean(existing?.trashed) &&
+        !Boolean(note?.trashed)
+      )
+    ) {
+      result[existingIndex] = note;
+    }
+  }
+  return result;
 }
 
 function fileNameTitle(fileName) {
@@ -488,7 +533,6 @@ async function syncNotes(input, localNotes, previousStates = {}) {
   const config = normalizeConfig(input);
   await ensureDirectory(config);
   const files = await listRemoteFiles(config);
-  const normalizedLocalNotes = [];
   const localById = new Map();
   for (const sourceNote of localNotes || []) {
     const fileName = sourceNote.remoteFileName ||
@@ -503,7 +547,7 @@ async function syncNotes(input, localNotes, previousStates = {}) {
       localById.set(note.id, note);
     }
   }
-  normalizedLocalNotes.push(...localById.values());
+  const normalizedLocalNotes = deduplicateLocalNotes([...localById.values()]);
   const activeLocalNotes = normalizedLocalNotes.filter((note) => !note.trashed);
   const localByRemoteName = new Map(
     activeLocalNotes
@@ -620,8 +664,65 @@ async function syncNotes(input, localNotes, previousStates = {}) {
     await waitForRequestSpacing();
   }
 
+  const remoteByTitle = new Map();
+  for (const snapshot of [...remoteSnapshots.values()]) {
+    const title = String(snapshot.note.title || "").trim().toLocaleLowerCase();
+    if (!title) continue;
+    const existing = remoteByTitle.get(title);
+    if (!existing) {
+      remoteByTitle.set(title, snapshot);
+      continue;
+    }
+    const existingPreferred =
+      preferredRemoteNameById.get(String(existing.note.id)) ===
+      existing.remoteFileName;
+    const snapshotPreferred =
+      preferredRemoteNameById.get(String(snapshot.note.id)) ===
+      snapshot.remoteFileName;
+    const keepSnapshot =
+      (snapshotPreferred && !existingPreferred) ||
+      (
+        snapshotPreferred === existingPreferred &&
+        Number(snapshot.updatedAt) >= Number(existing.updatedAt)
+      );
+    if (keepSnapshot) {
+      duplicateRemoteFiles.add(existing.remoteFileName);
+      remoteSnapshots.delete(String(existing.note.id));
+      remoteByTitle.set(title, snapshot);
+    } else {
+      duplicateRemoteFiles.add(snapshot.remoteFileName);
+      remoteSnapshots.delete(String(snapshot.note.id));
+    }
+  }
+
+  const supersededLocalIds = new Set();
+  const supersededLocalFileNames = new Set();
+  for (const note of activeLocalNotes) {
+    const title = String(note.title || "").trim().toLocaleLowerCase();
+    if (!title) continue;
+    const remote = remoteByTitle.get(title);
+    if (!remote || String(remote.note.id) === String(note.id)) continue;
+    if (Number(note.updatedAt) > Number(remote.updatedAt)) {
+      remoteSnapshots.delete(String(remote.note.id));
+      remoteByTitle.set(title, {
+        ...remote,
+        note,
+        updatedAt: Number(note.updatedAt),
+        contentHash: noteContentHash(note)
+      });
+      note.remoteFileName = remote.remoteFileName;
+      duplicateRemoteFiles.delete(remote.remoteFileName);
+    } else {
+      supersededLocalIds.add(String(note.id));
+      if (note.remoteFileName) {
+        supersededLocalFileNames.add(note.remoteFileName);
+      }
+    }
+  }
+
   const remoteDeletedLocalNotes = new Map();
   for (const note of activeLocalNotes) {
+    if (supersededLocalIds.has(String(note.id))) continue;
     const fileName = note.remoteFileName;
     if (!fileName || remoteFilesByName.has(fileName)) continue;
     const state = previousStates?.[fileName];
@@ -642,6 +743,7 @@ async function syncNotes(input, localNotes, previousStates = {}) {
   const notesToUpload = [];
 
   for (const note of normalizedLocalNotes) {
+    if (supersededLocalIds.has(String(note.id))) continue;
     const remoteDeleted = remoteDeletedLocalNotes.get(String(note.id));
     if (remoteDeleted) {
       mergedById.set(String(note.id), remoteDeleted);
@@ -675,6 +777,9 @@ async function syncNotes(input, localNotes, previousStates = {}) {
   }
   for (const note of remoteDeletedLocalNotes.values()) {
     if (note.remoteFileName) delete nextStates[note.remoteFileName];
+  }
+  for (const fileName of supersededLocalFileNames) {
+    delete nextStates[fileName];
   }
   for (const note of notesToUpload) {
     const snapshot = remoteSnapshots.get(String(note.id));
@@ -759,5 +864,6 @@ module.exports = {
   downloadNotes,
   buildFrontmatter,
   parseNoteFile,
+  deduplicateLocalNotes,
   stableNoteIdForFileName
 };

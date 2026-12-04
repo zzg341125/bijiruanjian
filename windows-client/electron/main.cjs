@@ -22,7 +22,14 @@ async function loadData() {
   await ensureStorage();
   try {
     const raw = await fs.readFile(userDataPath("notes.json"), "utf8");
-    return JSON.parse(raw);
+    const data = JSON.parse(raw);
+    const notes = Array.isArray(data.notes) ? data.notes : [];
+    const deduplicated = webdav.deduplicateLocalNotes(notes);
+    if (deduplicated.length !== notes.length) {
+      data.notes = deduplicated;
+      await saveData(data);
+    }
+    return data;
   } catch (error) {
     if (error.code !== "ENOENT") console.error("读取便签数据失败", error);
     return {
