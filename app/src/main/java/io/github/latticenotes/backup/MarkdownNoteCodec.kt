@@ -112,10 +112,19 @@ object MarkdownNoteCodec {
         }
     }
 
-    fun decode(markdown: String, sourceFileName: String = ""): DecodedMarkdownNote? {
+    fun decode(
+        markdown: String,
+        sourceFileName: String = "",
+        includeEmbeddedAttachments: Boolean = true,
+    ): DecodedMarkdownNote? {
         val normalized = markdown.removePrefix("\uFEFF")
         yamlHeaderPattern.find(normalized)?.let { yamlHeader ->
-            decodeYamlFrontmatter(yamlHeader, normalized, sourceFileName)?.let {
+            decodeYamlFrontmatter(
+                yamlHeader,
+                normalized,
+                sourceFileName,
+                includeEmbeddedAttachments,
+            )?.let {
                 return it
             }
         }
@@ -168,7 +177,11 @@ object MarkdownNoteCodec {
         )
         return DecodedMarkdownNote(
             note = note,
-            embeddedAttachments = embeddedAttachments(body),
+            embeddedAttachments = if (includeEmbeddedAttachments) {
+                embeddedAttachments(body)
+            } else {
+                emptyList()
+            },
             folderName = decodeValue(metadata["folder-name"].orEmpty()).ifBlank { null },
             folderColor = metadata["folder-color"]?.toLongOrNull() ?: 0xFF305C4A,
         )
@@ -178,6 +191,7 @@ object MarkdownNoteCodec {
         header: MatchResult,
         markdown: String,
         sourceFileName: String,
+        includeEmbeddedAttachments: Boolean,
     ): DecodedMarkdownNote? {
         val metadata = header.groupValues[1]
             .lineSequence()
@@ -233,7 +247,11 @@ object MarkdownNoteCodec {
         )
         return DecodedMarkdownNote(
             note = note,
-            embeddedAttachments = embeddedAttachments(body),
+            embeddedAttachments = if (includeEmbeddedAttachments) {
+                embeddedAttachments(body)
+            } else {
+                emptyList()
+            },
             folderName = null,
             folderColor = 0xFF305C4A,
         )

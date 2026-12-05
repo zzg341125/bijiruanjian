@@ -67,47 +67,7 @@ object OnlineSyncManager {
                 val states = repository.getMarkdownSyncStates().toMutableMap()
                 val headers = repository.getAllNoteHeaders()
                 val remoteNames = repository.getRemoteFileNames()
-                val localDocuments = localBefore.mapValues { (name, content) ->
-                    MarkdownNoteCodec.decode(content, name)
-                }
                 var baseIndex = repository.getMarkdownSyncIndex() ?: SharedSyncIndex()
-                if (baseIndex.notes.isEmpty()) {
-                    val derived = linkedMapOf<String, SharedSyncEntry>()
-                    states.forEach { (name, state) ->
-                        val local = localDocuments[name]?.note
-                            ?: headers.firstOrNull { remoteNames[it.id] == name }?.let { header ->
-                                header.toDeletedSyncNote()
-                            }
-                            ?: return@forEach
-                        val localHash = if (local.trashed) {
-                            DELETED_SYNC_HASH
-                        } else {
-                            SharedSyncProtocol.versionHash(local)
-                        }
-                        val unchanged = if (state.localHash.isNotBlank()) {
-                            if (local.trashed) {
-                                true
-                            } else {
-                                localBefore[name]?.sha256() == state.localHash
-                            }
-                        } else {
-                            false
-                        }
-                        if (!unchanged) return@forEach
-                        derived[local.id.toString()] = SharedSyncEntry(
-                            id = local.id.toString(),
-                            fileName = name,
-                            fingerprint = state.remoteFingerprint,
-                            contentHash = SharedSyncProtocol.contentHash(
-                                local.title,
-                                local.body,
-                            ),
-                            versionHash = localHash,
-                            updatedAt = local.updatedAt,
-                        )
-                    }
-                    baseIndex = SharedSyncIndex(notes = derived)
-                }
                 val remoteIndex = client.loadSyncIndex()?.let {
                     SharedSyncProtocol.indexFromJson(it)
                 } ?: SharedSyncIndex()
@@ -116,23 +76,27 @@ object OnlineSyncManager {
                     baseIndex.notes.isNotEmpty() &&
                     remoteIndex.notes.isEmpty() &&
                     remoteFiles.isEmpty() &&
-                    localDocuments.isNotEmpty()
+                    localBefore.isNotEmpty()
                 ) {
                     return@runCatching "同步已暂停：远端目录为空，但本地仍有便签。" +
                         "请检查 WebDAV 地址，确认无误后可重新同步。"
                 }
 
                 val localById = linkedMapOf<String, LocalSyncVersion>()
-                localDocuments.forEach { (fileName, document) ->
-                    val note = document?.note ?: return@forEach
+                localBefore.forEach { (fileName, content) ->
+                    val note = MarkdownNoteCodec.decode(
+                        content,
+                        fileName,
+                        includeEmbeddedAttachments = false,
+                    )?.note ?: return@forEach
                     if (note.syncAsBinary) return@forEach
                     putLatestLocalVersion(
                         localById,
                         LocalSyncVersion(
                             id = note.id.toString(),
                             fileName = fileName,
-                            note = note,
-                            document = document,
+                            note = note.copy(body = ""),
+                            fileHash = content.sha256(),
                             contentHash = SharedSyncProtocol.contentHash(
                                 note.title,
                                 note.body,
@@ -151,13 +115,47 @@ object OnlineSyncManager {
                             id = header.id.toString(),
                             fileName = fileName,
                             note = header.toDeletedSyncNote(),
-                            document = null,
+                            fileHash = "",
                             contentHash = "",
                             versionHash = DELETED_SYNC_HASH,
                             updatedAt = header.updatedAt,
                             trashed = true,
                         ),
                     )
+                }
+                if (baseIndex.notes.isEmpty()) {
+                    val derived = linkedMapOf<String, SharedSyncEntry>()
+                    states.forEach { (name, state) ->
+                        val local = localById.values.firstOrNull { it.fileName == name }
+                            ?: headers.firstOrNull { remoteNames[it.id] == name }?.let { header ->
+                                LocalSyncVersion(
+                                    id = header.id.toString(),
+                                    fileName = name,
+                                    note = header.toDeletedSyncNote(),
+                                    fileHash = "",
+                                    contentHash = "",
+                                    versionHash = DELETED_SYNC_HASH,
+                                    updatedAt = header.updatedAt,
+                                    trashed = true,
+                                )
+                            }
+                            ?: return@forEach
+                        val unchanged = local.trashed ||
+                            (
+                                state.localHash.isNotBlank() &&
+                                    local.fileHash == state.localHash
+                                )
+                        if (!unchanged) return@forEach
+                        derived[local.id] = SharedSyncEntry(
+                            id = local.id,
+                            fileName = name,
+                            fingerprint = state.remoteFingerprint,
+                            contentHash = local.contentHash,
+                            versionHash = local.versionHash,
+                            updatedAt = local.updatedAt,
+                        )
+                    }
+                    baseIndex = SharedSyncIndex(notes = derived)
                 }
                 val localByFileName = localById.values
                     .filter { !it.trashed && it.fileName.isNotBlank() }
@@ -178,6 +176,7 @@ object OnlineSyncManager {
                 val remoteVersions = linkedMapOf<String, RemoteSyncVersion>()
                 val filesToDownload = linkedSetOf<WebDavRemoteFile>()
                 var downloaded = 0
+                val stateByFileName = states
 
                 fun addRemoteVersion(version: RemoteSyncVersion) {
                     val existing = remoteVersions[version.id]
@@ -211,11 +210,25 @@ object OnlineSyncManager {
                     val preferredEntry = when {
                         remoteEntry != null &&
                             remoteEntry.fingerprint == file.fingerprint &&
-                            remoteEntry.versionHash == local?.versionHash -> remoteEntry
+                            (
+                                remoteEntry.versionHash == local?.versionHash ||
+                                    legacyStateMatches(
+                                        stateByFileName[file.name],
+                                        file,
+                                        local,
+                                    )
+                                ) -> remoteEntry
                         remoteIndex.notes.isEmpty() &&
                             baseEntry != null &&
                             baseEntry.fingerprint == file.fingerprint &&
-                            baseEntry.versionHash == local?.versionHash -> baseEntry
+                            (
+                                baseEntry.versionHash == local?.versionHash ||
+                                    legacyStateMatches(
+                                        stateByFileName[file.name],
+                                        file,
+                                        local,
+                                    )
+                                ) -> baseEntry
                         else -> null
                     }
                     if (local != null && preferredEntry != null) {
@@ -227,10 +240,11 @@ object OnlineSyncManager {
                                     fileName = file.name,
                                     fingerprint = file.fingerprint,
                                     note = note,
-                                    document = local.document,
+                                    document = null,
                                     contentHash = preferredEntry.contentHash
                                         .ifBlank { local.contentHash },
-                                    versionHash = preferredEntry.versionHash,
+                                    versionHash = preferredEntry.versionHash
+                                        .ifBlank { local.versionHash },
                                     updatedAt = preferredEntry.updatedAt
                                         .takeIf { it > 0 } ?: local.updatedAt,
                                 ),
@@ -309,7 +323,7 @@ object OnlineSyncManager {
                         remoteVersions[local.id] = remote.copy(
                             id = local.id,
                             note = local.note ?: remote.note,
-                            document = local.document ?: remote.document,
+                            document = remote.document,
                             contentHash = local.contentHash,
                             versionHash = local.versionHash,
                             updatedAt = local.updatedAt,
@@ -331,7 +345,6 @@ object OnlineSyncManager {
                     addAll(supersededLocalIds)
                 }
                 val finalIndexNotes = linkedMapOf<String, SharedSyncEntry>()
-                val finalNotes = linkedMapOf<String, NoteEntity>()
                 val uploadCandidates = linkedMapOf<String, String>()
                 val documentsToImport = linkedMapOf<String, DecodedMarkdownNote>()
                 val localIdsForDuplicates = linkedSetOf<Long>()
@@ -404,7 +417,6 @@ object OnlineSyncManager {
                                     versionHash = local.versionHash,
                                     updatedAt = local.updatedAt,
                                 )
-                                finalNotes[id] = note
                             } else {
                                 val deletedAt = local?.updatedAt
                                     ?.takeIf { it > 0 }
@@ -421,7 +433,6 @@ object OnlineSyncManager {
                                     deleted = true,
                                     deletedAt = deletedAt,
                                 )
-                                local?.note?.let { finalNotes[id] = it.copy(trashed = true) }
                             }
                         }
                         SharedSyncWinner.REMOTE -> {
@@ -442,7 +453,6 @@ object OnlineSyncManager {
                                     versionHash = remote.versionHash,
                                     updatedAt = remote.updatedAt,
                                 )
-                                finalNotes[id] = remote.note
                             } else {
                                 val localNote = local?.note
                                 if (
@@ -452,10 +462,6 @@ object OnlineSyncManager {
                                 ) {
                                     repository.moveToTrashFromRemote(localNote.id)
                                     deletedLocalCount++
-                                    finalNotes[id] = localNote.copy(
-                                        trashed = true,
-                                        deletedAt = System.currentTimeMillis(),
-                                    )
                                     remoteNamesToDelete += oldFileName
                                 }
                                 val deletedAt = remoteIndex.notes[id]?.deletedAt
@@ -473,7 +479,6 @@ object OnlineSyncManager {
                         }
                         SharedSyncWinner.SAME -> {
                             if (local != null) {
-                                finalNotes[id] = local.note!!
                                 if (local.trashed) {
                                     val deletedAt = remoteIndex.notes[id]?.deletedAt
                                         ?.takeIf { it > 0 }
@@ -497,7 +502,6 @@ object OnlineSyncManager {
                                     )
                                 }
                             } else if (remote != null) {
-                                finalNotes[id] = remote.note
                                 finalIndexNotes[id] = SharedSyncEntry(
                                     id = id,
                                     fileName = remote.fileName,
@@ -758,12 +762,23 @@ private data class LocalSyncVersion(
     val id: String,
     val fileName: String,
     val note: NoteEntity?,
-    val document: DecodedMarkdownNote?,
+    val fileHash: String,
     val contentHash: String,
     val versionHash: String,
     val updatedAt: Long,
     val trashed: Boolean,
 )
+
+private fun legacyStateMatches(
+    state: MarkdownSyncState?,
+    file: WebDavRemoteFile,
+    local: LocalSyncVersion?,
+): Boolean = state != null &&
+    local != null &&
+    !local.trashed &&
+    state.remoteFingerprint == file.fingerprint &&
+    state.localHash.isNotBlank() &&
+    state.localHash == local.fileHash
 
 private data class RemoteSyncVersion(
     val id: String,
