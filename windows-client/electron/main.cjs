@@ -84,6 +84,30 @@ function createWindow() {
   });
 
   mainWindow.loadFile(path.join(__dirname, "..", "src", "index.html"));
+  mainWindow.webContents.on("context-menu", (_event, params) => {
+    const template = [];
+    if (params.isEditable) {
+      template.push(
+        { role: "undo", label: "撤销", enabled: params.editFlags.canUndo },
+        { role: "redo", label: "重做", enabled: params.editFlags.canRedo },
+        { type: "separator" },
+        { role: "cut", label: "剪切", enabled: params.editFlags.canCut },
+        { role: "copy", label: "复制", enabled: params.editFlags.canCopy },
+        { role: "paste", label: "粘贴", enabled: params.editFlags.canPaste },
+        { type: "separator" },
+        {
+          role: "selectAll",
+          label: "全选",
+          enabled: params.editFlags.canSelectAll
+        }
+      );
+    } else if (params.selectionText?.trim()) {
+      template.push({ role: "copy", label: "复制" });
+    }
+    if (template.length > 0) {
+      Menu.buildFromTemplate(template).popup({ window: mainWindow });
+    }
+  });
   mainWindow.on("closed", () => {
     mainWindow = null;
   });

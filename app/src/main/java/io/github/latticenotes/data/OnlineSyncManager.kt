@@ -245,6 +245,7 @@ object OnlineSyncManager {
                                         .ifBlank { local.contentHash },
                                     versionHash = preferredEntry.versionHash
                                         .ifBlank { local.versionHash },
+                                    format = preferredEntry.format,
                                     updatedAt = preferredEntry.updatedAt
                                         .takeIf { it > 0 } ?: local.updatedAt,
                                 ),
@@ -285,6 +286,11 @@ object OnlineSyncManager {
                                 note.body,
                             ),
                             versionHash = SharedSyncProtocol.versionHash(note),
+                            format = if (content.startsWith("<!-- quyang-note")) {
+                                "quyang-note"
+                            } else {
+                                "legacy"
+                            },
                             updatedAt = note.updatedAt,
                         ),
                     )
@@ -415,6 +421,7 @@ object OnlineSyncManager {
                                     fileName = fileName,
                                     contentHash = local.contentHash,
                                     versionHash = local.versionHash,
+                                    format = "quyang-note",
                                     updatedAt = local.updatedAt,
                                 )
                             } else {
@@ -451,6 +458,7 @@ object OnlineSyncManager {
                                     fingerprint = remote.fingerprint,
                                     contentHash = remote.contentHash,
                                     versionHash = remote.versionHash,
+                                    format = remote.format,
                                     updatedAt = remote.updatedAt,
                                 )
                             } else {
@@ -498,6 +506,7 @@ object OnlineSyncManager {
                                         fingerprint = remote?.fingerprint.orEmpty(),
                                         contentHash = local.contentHash,
                                         versionHash = local.versionHash,
+                                        format = remote?.format.orEmpty(),
                                         updatedAt = local.updatedAt,
                                     )
                                 }
@@ -508,6 +517,7 @@ object OnlineSyncManager {
                                     fingerprint = remote.fingerprint,
                                     contentHash = remote.contentHash,
                                     versionHash = remote.versionHash,
+                                    format = remote.format,
                                     updatedAt = remote.updatedAt,
                                 )
                             }
@@ -792,6 +802,7 @@ private data class RemoteSyncVersion(
     val document: DecodedMarkdownNote?,
     val contentHash: String,
     val versionHash: String,
+    val format: String,
     val updatedAt: Long,
 )
 

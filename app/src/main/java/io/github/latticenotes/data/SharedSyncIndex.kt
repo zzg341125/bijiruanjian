@@ -13,6 +13,7 @@ data class SharedSyncEntry(
     val fingerprint: String = "",
     val contentHash: String = "",
     val versionHash: String = "",
+    val format: String = "",
     val updatedAt: Long = 0,
     val deleted: Boolean = false,
     val deletedAt: Long = 0,
@@ -72,6 +73,7 @@ object SharedSyncProtocol {
                         fingerprint = value.optString("fingerprint"),
                         contentHash = value.optString("contentHash"),
                         versionHash = value.optString("versionHash"),
+                        format = value.optString("format"),
                         updatedAt = value.optLong("updatedAt", 0),
                         deleted = value.optBoolean("deleted", false),
                         deletedAt = value.optLong("deletedAt", 0),
@@ -96,6 +98,7 @@ object SharedSyncProtocol {
                     fingerprint = entry.fingerprint,
                     contentHash = entry.contentHash,
                     versionHash = entry.versionHash,
+                    format = entry.format,
                     updatedAt = entry.updatedAt,
                     deleted = entry.deleted,
                     deletedAt = entry.deletedAt,
@@ -108,6 +111,7 @@ object SharedSyncProtocol {
                 entry.fingerprint,
                 entry.contentHash,
                 entry.versionHash,
+                entry.format,
                 entry.updatedAt.toString(),
                 if (entry.deleted) "1" else "0",
                 entry.deletedAt.toString(),
@@ -123,6 +127,7 @@ object SharedSyncProtocol {
                     put("fingerprint", entry.fingerprint)
                     put("contentHash", entry.contentHash)
                     put("versionHash", entry.versionHash)
+                    put("format", entry.format)
                     put("updatedAt", entry.updatedAt)
                     put("deleted", entry.deleted)
                     put("deletedAt", entry.deletedAt)

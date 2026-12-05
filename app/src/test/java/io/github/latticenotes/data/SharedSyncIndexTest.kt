@@ -67,6 +67,7 @@ class SharedSyncIndexTest {
                     fingerprint = "etag|date|size",
                     contentHash = "content",
                     versionHash = "version",
+                    format = "quyang-note",
                     updatedAt = 1234,
                 ),
                 "43" to SharedSyncEntry(
@@ -86,6 +87,7 @@ class SharedSyncIndexTest {
 
         assertEquals(index.notes.keys, decoded.notes.keys)
         assertEquals("同步测试.md", decoded.notes.getValue("42").fileName)
+        assertEquals("quyang-note", decoded.notes.getValue("42").format)
         assertTrue(decoded.notes.getValue("43").deleted)
     }
 }

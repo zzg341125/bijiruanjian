@@ -1,6 +1,6 @@
 const crypto = require("node:crypto");
 
-const USER_AGENT = "QuyangNotes-Windows/0.11.44";
+const USER_AGENT = "QuyangNotes-Windows/0.11.45";
 const SYNC_INTERVAL_MILLIS = 10 * 60_000;
 const REQUEST_SPACING_MILLIS = 250;
 const TRAFFIC_QUOTA_COOLDOWN_MILLIS = 6 * 60 * 60_000;
@@ -112,22 +112,34 @@ function unescapeXml(value) {
 
 function buildFrontmatter(note) {
   const markdown = note.bodyMarkdown || note.bodyText || "";
-  const encodedMarkdown = Buffer.from(markdown, "utf8").toString("base64");
+  const safeTitle = String(note.title || "").replace(/[\r\n]+/g, " ").trim();
+  const displayTitle = safeTitle || "无标题";
+  const encodeValue = (value) => Buffer.from(String(value || ""), "utf8")
+    .toString("base64url");
   return [
-    "---",
-    `id: ${note.id}`,
-    `title: ${JSON.stringify(note.title || "")}`,
-    `createdAt: ${Number(note.createdAt) || Date.now()}`,
-    `updatedAt: ${Number(note.updatedAt) || Date.now()}`,
-    `starred: ${Boolean(note.starred)}`,
-    `pinned: ${Boolean(note.pinned)}`,
-    `trashed: ${Boolean(note.trashed)}`,
-    `folderId: ${note.folderId ? JSON.stringify(note.folderId) : "null"}`,
-    `tagsBase64: ${Buffer.from(String(note.tags || ""), "utf8").toString("base64")}`,
-    `bodyMarkdownBase64: ${encodedMarkdown}`,
-    "---",
+    "<!-- quyang-note",
+    "version=1",
+    `id=${note.id}`,
+    `title=${encodeValue(safeTitle)}`,
+    "format=MARKDOWN",
+    `folder-id=${note.folderId || ""}`,
+    "folder-name=",
+    "folder-color=0",
+    `tags=${encodeValue(note.tags)}`,
+    `color=${Number(note.color) || 4294505706}`,
+    `pinned=${Boolean(note.pinned)}`,
+    `starred=${Boolean(note.starred)}`,
+    `trashed=${Boolean(note.trashed)}`,
+    `created-at=${Number(note.createdAt) || Date.now()}`,
+    `updated-at=${Number(note.updatedAt) || Date.now()}`,
+    `deleted-at=${note.deletedAt == null ? "" : Number(note.deletedAt)}`,
+    "reminder-at=",
+    "-->",
     "",
-    markdown
+    `# ${displayTitle}`,
+    "",
+    String(markdown || "").trimEnd(),
+    ""
   ].join("\n");
 }
 
@@ -259,6 +271,7 @@ function normalizeSyncIndex(value) {
       fingerprint: String(source?.fingerprint || ""),
       contentHash: String(source?.contentHash || ""),
       versionHash: String(source?.versionHash || ""),
+      format: String(source?.format || ""),
       updatedAt: Number(source?.updatedAt) || 0,
       deleted: Boolean(source?.deleted),
       deletedAt: Number(source?.deletedAt) || 0
@@ -276,6 +289,7 @@ function finalizeSyncIndex(notes) {
       fingerprint: String(note.fingerprint || ""),
       contentHash: String(note.contentHash || ""),
       versionHash: String(note.versionHash || ""),
+      format: String(note.format || ""),
       updatedAt: Number(note.updatedAt) || 0,
       deleted: Boolean(note.deleted),
       deletedAt: Number(note.deletedAt) || 0
@@ -478,7 +492,8 @@ function parseNoteFile(content, fallbackId, options = {}) {
       folderId: values.get("folder-id") || null,
       tags: decodeBase64Url(values.get("tags")),
       attachments: [],
-      remoteFileName: fileName
+      remoteFileName: fileName,
+      sourceFormat: "quyang-note"
     };
   }
 
@@ -518,7 +533,8 @@ function parseNoteFile(content, fallbackId, options = {}) {
         ? Buffer.from(values.get("tagsBase64"), "base64").toString("utf8")
         : "",
       attachments: [],
-      remoteFileName: fileName
+      remoteFileName: fileName,
+      sourceFormat: "yaml"
     };
   }
 
@@ -541,7 +557,8 @@ function parseNoteFile(content, fallbackId, options = {}) {
     trashed: false,
     folderId: null,
     attachments: [],
-    remoteFileName: fileName
+    remoteFileName: fileName,
+    sourceFormat: "markdown"
   };
 }
 
@@ -849,7 +866,8 @@ async function syncNotes(input, localNotes, previousStates = {}, previousIndex =
       remoteFileName: file.fileName,
       fingerprint: file.fingerprint,
       contentHash: noteSyncContentHash(note),
-      versionHash: noteSyncVersionHash(note)
+      versionHash: noteSyncVersionHash(note),
+      format: note.sourceFormat || ""
     };
   }
 
@@ -874,7 +892,8 @@ async function syncNotes(input, localNotes, previousStates = {}, previousIndex =
         remoteFileName: file.fileName,
         fingerprint: file.fingerprint,
         contentHash: entry.contentHash || noteSyncContentHash(local),
-        versionHash: entry.versionHash
+        versionHash: entry.versionHash,
+        format: entry.format || ""
       });
     } else {
       const snapshot = await readRemoteSnapshot(file, entry.id);
@@ -909,7 +928,8 @@ async function syncNotes(input, localNotes, previousStates = {}, previousIndex =
           remoteFileName: file.fileName,
           fingerprint: file.fingerprint,
           contentHash: entry.contentHash || noteSyncContentHash(local),
-          versionHash: entry.versionHash
+          versionHash: entry.versionHash,
+          format: entry.format || ""
         });
       } else {
         const snapshot = await readRemoteSnapshot(file, entry.id);
@@ -1112,6 +1132,20 @@ async function syncNotes(input, localNotes, previousStates = {}, previousIndex =
     }
   }
 
+  const uploadIds = new Set(notesToUpload.map((note) => String(note.id)));
+  for (const [id, note] of mergedById) {
+    if (note.trashed || uploadIds.has(id)) continue;
+    const snapshot = remoteSnapshots.get(id);
+    const format = snapshot?.format || remoteIndex.notes[id]?.format || "";
+    if (format === "quyang-note") continue;
+    note.remoteFileName = note.remoteFileName ||
+      snapshot?.remoteFileName ||
+      remoteIndex.notes[id]?.fileName ||
+      defaultNoteFileName(id);
+    notesToUpload.push(note);
+    uploadIds.add(id);
+  }
+
   let uploaded = 0;
   for (const note of notesToUpload) {
     const id = String(note.id);
@@ -1131,6 +1165,7 @@ async function syncNotes(input, localNotes, previousStates = {}, previousIndex =
       fingerprint: "",
       contentHash: noteSyncContentHash(note),
       versionHash: noteSyncVersionHash(note),
+      format: "quyang-note",
       updatedAt: Number(note.updatedAt) || Date.now(),
       deleted: false,
       deletedAt: 0
@@ -1164,6 +1199,7 @@ async function syncNotes(input, localNotes, previousStates = {}, previousIndex =
       fingerprint: snapshot?.fingerprint || remoteIndex.notes[id]?.fingerprint || "",
       contentHash: noteSyncContentHash(note),
       versionHash: noteSyncVersionHash(note),
+      format: "quyang-note",
       updatedAt: Number(note.updatedAt) || Number(snapshot?.updatedAt) || Date.now(),
       deleted: false,
       deletedAt: 0

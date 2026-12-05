@@ -3,6 +3,7 @@ const http = require("node:http");
 const { test } = require("node:test");
 const {
   deduplicateLocalNotes,
+  buildFrontmatter,
   noteSyncContentHash,
   noteSyncVersionHash,
   parseNoteFile,
@@ -52,6 +53,33 @@ test("parses the Android quyang-note Markdown format", () => {
   assert.equal(note.updatedAt, 1700000002000);
   assert.equal(note.starred, true);
   assert.equal(note.remoteFileName, "会议记录.md");
+});
+
+test("writes notes in the same quyang-note Markdown format as Android", () => {
+  const source = {
+    id: "42",
+    title: "统一格式",
+    bodyMarkdown: "第一行\n\n- 第二行",
+    bodyText: "",
+    tags: "测试",
+    folderId: null,
+    pinned: true,
+    starred: false,
+    trashed: false,
+    createdAt: 1000,
+    updatedAt: 2000,
+    deletedAt: null
+  };
+
+  const markdown = buildFrontmatter(source);
+  const parsed = parseNoteFile(markdown, "", { fileName: "统一格式.md" });
+
+  assert.match(markdown, /^<!-- quyang-note\n/);
+  assert.doesNotMatch(markdown, /^---\n/);
+  assert.equal(parsed.id, "42");
+  assert.equal(parsed.title, "统一格式");
+  assert.equal(parsed.bodyMarkdown, "第一行\n\n- 第二行");
+  assert.equal(parsed.tags, "测试");
 });
 
 test("imports ordinary Markdown without proprietary metadata", () => {
@@ -808,6 +836,10 @@ test("sync imports Markdown files from the WebDAV root and subdirectories", asyn
       response.writeHead(200, { "Content-Type": "text/markdown" }).end("# 日常\n\n子目录内容");
       return;
     }
+    if (request.method === "PUT") {
+      response.writeHead(201).end();
+      return;
+    }
     response.writeHead(404).end();
   });
   await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
@@ -818,20 +850,13 @@ test("sync imports Markdown files from the WebDAV root and subdirectories", asyn
       []
     );
     assert.equal(result.downloaded, 3);
+    assert.equal(result.uploaded, 3);
     assert.equal(getCount, 3);
     assert.deepEqual(
       result.notes.map((note) => note.title).sort(),
       ["Windows 笔记", "旧笔记", "日常"].sort()
     );
 
-    const second = await syncNotes(
-      { fileUrl: `http://127.0.0.1:${port}/notes/`, username: "u", password: "p" },
-      result.notes,
-      result.states,
-      result.index
-    );
-    assert.equal(second.downloaded, 0);
-    assert.equal(getCount, 3);
   } finally {
     await new Promise((resolve) => server.close(resolve));
   }

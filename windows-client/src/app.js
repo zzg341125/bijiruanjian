@@ -581,9 +581,9 @@ function scheduleSave() {
   }, 450);
 }
 
-async function flushSave({ triggerSync = true } = {}) {
+async function flushSave({ triggerSync = true, captureEditor = true } = {}) {
   const note = currentNote();
-  if (note && !note.trashed) {
+  if (captureEditor && note && !note.trashed) {
     note.title = elements.noteTitle.value;
     note.bodyMarkdown = htmlToMarkdown(sanitizeEditorHtml(elements.noteEditor.innerHTML));
     note.bodyText = markdownPreview(note.bodyMarkdown);
@@ -922,8 +922,8 @@ async function syncWebDav({ silent = false } = {}) {
     state.data.settings.webDavSyncStates = result.states || {};
     state.data.settings.webDavSyncIndex = result.index || null;
     clearWebDavCooldown();
-    await flushSave({ triggerSync: false });
     render();
+    await flushSave({ triggerSync: false, captureEditor: false });
     const time = new Date(result.syncedAt).toLocaleTimeString("zh-CN", {
       hour: "2-digit",
       minute: "2-digit"
@@ -1077,6 +1077,17 @@ function bindEvents() {
   elements.addFolderButton.addEventListener("click", addFolder);
   elements.noteTitle.addEventListener("input", scheduleSave);
   elements.noteEditor.addEventListener("input", scheduleSave);
+  elements.noteTitle.addEventListener("keydown", (event) => {
+    if (event.key !== "Enter" || event.isComposing) return;
+    event.preventDefault();
+    elements.noteEditor.focus();
+    const selection = window.getSelection();
+    const range = document.createRange();
+    range.selectNodeContents(elements.noteEditor);
+    range.collapse(true);
+    selection.removeAllRanges();
+    selection.addRange(range);
+  });
   document.addEventListener("selectionchange", rememberSelection);
 
   document.querySelectorAll("[data-command]").forEach((button) => {
