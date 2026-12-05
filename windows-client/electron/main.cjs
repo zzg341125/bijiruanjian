@@ -24,8 +24,9 @@ async function loadData() {
     const raw = await fs.readFile(userDataPath("notes.json"), "utf8");
     const data = JSON.parse(raw);
     const notes = Array.isArray(data.notes) ? data.notes : [];
+    const repairedCaptions = webdav.repairOversizedImageCaptionsInNotes(notes);
     const deduplicated = webdav.deduplicateLocalNotes(notes);
-    if (deduplicated.length !== notes.length) {
+    if (repairedCaptions > 0 || deduplicated.length !== notes.length) {
       data.notes = deduplicated;
       await saveData(data);
     }

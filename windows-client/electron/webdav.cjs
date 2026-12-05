@@ -1,6 +1,6 @@
 const crypto = require("node:crypto");
 
-const USER_AGENT = "QuyangNotes-Windows/0.11.39";
+const USER_AGENT = "QuyangNotes-Windows/0.11.40";
 const SYNC_INTERVAL_MILLIS = 10 * 60_000;
 const REQUEST_SPACING_MILLIS = 250;
 const TRAFFIC_QUOTA_COOLDOWN_MILLIS = 6 * 60 * 60_000;
@@ -239,6 +239,25 @@ function deduplicateLocalNotes(notes) {
   return result;
 }
 
+function repairOversizedImageCaptions(markdown) {
+  return String(markdown || "").replace(/!\[([^\]]*)\]\(/g, (match, caption) =>
+    caption.length > 512 ? "![图片](" : match
+  );
+}
+
+function repairOversizedImageCaptionsInNotes(notes) {
+  let repaired = 0;
+  for (const note of notes || []) {
+    const original = String(note?.bodyMarkdown || "");
+    const cleaned = repairOversizedImageCaptions(original);
+    if (cleaned !== original) {
+      note.bodyMarkdown = cleaned;
+      repaired++;
+    }
+  }
+  return repaired;
+}
+
 function fileNameTitle(fileName) {
   const name = String(fileName || "").split("/").pop() || "";
   return name.replace(/\.(?:md|markdown|txt)$/i, "").trim() || "Markdown 记事";
@@ -276,7 +295,9 @@ function parseNoteFile(content, fallbackId, options = {}) {
     const values = metadataLines(androidHeader[1]);
     const title = decodeBase64Url(values.get("title")).trim() || fileNameTitle(fileName);
     const plainBody = source.slice(androidHeader[0].length);
-    const bodyMarkdown = stripLeadingHeading(plainBody, title);
+    const bodyMarkdown = repairOversizedImageCaptions(
+      stripLeadingHeading(plainBody, title)
+    );
     return {
       id: normalizedNoteId(values.get("id") || fallbackId, fileName),
       title,
@@ -305,9 +326,11 @@ function parseNoteFile(content, fallbackId, options = {}) {
       : plainBody;
     const title = String(unquote(values.get("title") || "\"\"")).trim() ||
       fileNameTitle(fileName);
-    const bodyMarkdown = decodedBody
-      ? (encodedBody ? decodedBody.trim() : stripLeadingHeading(decodedBody, title))
-      : legacyBody;
+    const bodyMarkdown = repairOversizedImageCaptions(
+      decodedBody
+        ? (encodedBody ? decodedBody.trim() : stripLeadingHeading(decodedBody, title))
+        : legacyBody
+    );
     return {
       id: normalizedNoteId(
         unquote(values.get("id") || JSON.stringify(fallbackId || "")),
@@ -330,9 +353,11 @@ function parseNoteFile(content, fallbackId, options = {}) {
 
   const heading = /^#\s+(.+?)(?:\n+|$)/.exec(source);
   const title = heading?.[1]?.trim() || fileNameTitle(fileName);
-  const bodyMarkdown = heading
-    ? source.slice(heading[0].length).trim()
-    : source.trim();
+  const bodyMarkdown = repairOversizedImageCaptions(
+    heading
+      ? source.slice(heading[0].length).trim()
+      : source.trim()
+  );
   return {
     id: normalizedNoteId(fallbackId, fileName),
     title,
@@ -798,5 +823,6 @@ module.exports = {
   buildFrontmatter,
   parseNoteFile,
   deduplicateLocalNotes,
+  repairOversizedImageCaptionsInNotes,
   stableNoteIdForFileName
 };

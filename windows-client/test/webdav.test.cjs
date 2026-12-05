@@ -4,6 +4,7 @@ const { test } = require("node:test");
 const {
   deduplicateLocalNotes,
   parseNoteFile,
+  repairOversizedImageCaptionsInNotes,
   stableNoteIdForFileName,
   syncNotes
 } = require("../electron/webdav.cjs");
@@ -65,6 +66,18 @@ test("uses the same stable numeric ID as Android for external files", () => {
   assert.equal(
     stableNoteIdForFileName("旧笔记.md"),
     "9223372036478030882"
+  );
+});
+
+test("repairs explosively escaped image captions", () => {
+  const notes = [{
+    bodyMarkdown: `![screenshot${"\\".repeat(100_000)}](data:image/png;base64,AA==)`
+  }];
+
+  assert.equal(repairOversizedImageCaptionsInNotes(notes), 1);
+  assert.equal(
+    notes[0].bodyMarkdown,
+    "![图片](data:image/png;base64,AA==)"
   );
 });
 

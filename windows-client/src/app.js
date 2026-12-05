@@ -108,7 +108,9 @@ function escapeHtml(value) {
 }
 
 function escapeMarkdown(value) {
-  return String(value ?? "").replace(/([\\`*_[\]()#])/g, "\\$1");
+  return String(value ?? "")
+    .replace(/\\([\\`*_[\]()#])/g, "$1")
+    .replace(/([\\`*_[\]()#])/g, "\\$1");
 }
 
 function safeImageUrl(value) {
@@ -143,6 +145,10 @@ function markdownToPlainText(markdown) {
     .replace(/\*\*|__|`/g, "")
     .replace(/\\([\\`*_[\]()#])/g, "$1")
     .trim();
+}
+
+function markdownPreview(markdown) {
+  return markdownToPlainText(String(markdown || "").slice(0, 8_192)).slice(0, 320);
 }
 
 function inlineMarkdownToHtml(value) {
@@ -338,7 +344,7 @@ function normalizeNote(note) {
       : (note.bodyText || "");
   }
   delete note.bodyHtml;
-  note.bodyText = markdownToPlainText(note.bodyMarkdown);
+  note.bodyText = markdownPreview(note.bodyMarkdown);
   note.attachments = note.attachments || [];
   return note;
 }
@@ -365,7 +371,7 @@ function filteredNotes() {
     if (!query) return true;
     return (
       note.title.toLocaleLowerCase().includes(query) ||
-      note.bodyText.toLocaleLowerCase().includes(query) ||
+      note.bodyMarkdown.toLocaleLowerCase().includes(query) ||
       (note.tags || "").toLocaleLowerCase().includes(query)
     );
   });
@@ -565,7 +571,7 @@ function scheduleSave() {
   if (!note || note.trashed) return;
   note.title = elements.noteTitle.value;
   note.bodyMarkdown = htmlToMarkdown(sanitizeEditorHtml(elements.noteEditor.innerHTML));
-  note.bodyText = markdownToPlainText(note.bodyMarkdown);
+  note.bodyText = markdownPreview(note.bodyMarkdown);
   note.updatedAt = now();
   markSaving();
   clearTimeout(state.saveTimer);
@@ -580,7 +586,7 @@ async function flushSave({ triggerSync = true } = {}) {
   if (note && !note.trashed) {
     note.title = elements.noteTitle.value;
     note.bodyMarkdown = htmlToMarkdown(sanitizeEditorHtml(elements.noteEditor.innerHTML));
-    note.bodyText = markdownToPlainText(note.bodyMarkdown);
+    note.bodyText = markdownPreview(note.bodyMarkdown);
   }
   clearTimeout(state.saveTimer);
   state.saveTimer = null;
@@ -803,7 +809,7 @@ async function copyCurrentNote() {
   if (!note) return;
   await flushSave();
   await navigator.clipboard.writeText(
-    `${note.title || "无标题"}\n\n${note.bodyText || ""}`
+    `${note.title || "无标题"}\n\n${markdownToPlainText(note.bodyMarkdown)}`
   );
   showToast("便签文字已复制");
 }
