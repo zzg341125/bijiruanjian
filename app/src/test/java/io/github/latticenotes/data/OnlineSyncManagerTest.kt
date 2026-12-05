@@ -49,4 +49,17 @@ class OnlineSyncManagerTest {
             OnlineSyncManager.duplicateTitleFileNames(files),
         )
     }
+
+    @Test
+    fun missingLocalNoteGetsAFileNameThatDoesNotOverwriteAnotherId() {
+        assertEquals(
+            "事故中队垫钱 (9223372036430622111).md",
+            nextAvailableMarkdownFileName(
+                preferredName = "事故中队垫钱.md",
+                title = "事故中队垫钱",
+                noteId = 9223372036430622111L,
+                usedNames = setOf("事故中队垫钱.md"),
+            ),
+        )
+    }
 }

@@ -10,7 +10,8 @@ const {
   repairOversizedImageCaptionsInNotes,
   stableNoteIdForFileName,
   syncDecision,
-  syncNotes
+  syncNotes,
+  uniqueNoteFileName
 } = require("../electron/webdav.cjs");
 
 function encodedTitle(value) {
@@ -104,6 +105,132 @@ test("uses the same stable numeric ID as Android for external files", () => {
     stableNoteIdForFileName("旧笔记.md"),
     "9223372036478030882"
   );
+});
+
+test("keeps exact 64-bit note IDs as decimal strings", () => {
+  const firstId = "9223372036430622111";
+  const secondId = "9223372036430622222";
+  const makeNote = (id, title) => parseNoteFile(
+    [
+      "<!-- quyang-note",
+      "version=1",
+      `id=${id}`,
+      `title=${encodedTitle(title)}`,
+      "updated-at=2000",
+      "trashed=false",
+      "-->",
+      "",
+      `# ${title}`,
+      "",
+      title
+    ].join("\n"),
+    "",
+    { fileName: `${title}.md` }
+  );
+
+  const first = makeNote(firstId, "精确 ID 一");
+  const second = makeNote(secondId, "精确 ID 二");
+
+  assert.equal(first.id, firstId);
+  assert.equal(second.id, secondId);
+  assert.notEqual(first.id, second.id);
+});
+
+test("allocates a unique remote file name when a title is already used", () => {
+  assert.equal(
+    uniqueNoteFileName(
+      "事故中队垫钱.md",
+      "事故中队垫钱",
+      "9223372036430622111",
+      new Set(["事故中队垫钱.md"])
+    ),
+    "事故中队垫钱 (9223372036430622111).md"
+  );
+});
+
+test("keeps the exact Markdown ID when an older index contains a rounded ID", async () => {
+  const exactId = "9223372036430622111";
+  const roundedId = "9223372036430622000";
+  const server = http.createServer((request, response) => {
+    if (request.method === "MKCOL") {
+      response.writeHead(405).end();
+      return;
+    }
+    if (request.method === "PROPFIND") {
+      response.writeHead(207, { "Content-Type": "application/xml; charset=utf-8" }).end(`
+        <d:multistatus xmlns:d="DAV:">
+          <d:response><d:href>/notes/</d:href></d:response>
+          <d:response>
+            <d:href>/notes/%E4%BA%8B%E6%95%85%E4%B8%AD%E9%98%9F%E5%9E%AB%E9%92%B1.md</d:href>
+            <d:propstat><d:prop><d:resourcetype/><d:getetag>"exact"</d:getetag></d:prop></d:propstat>
+          </d:response>
+        </d:multistatus>
+      `);
+      return;
+    }
+    if (request.method === "GET" && request.url.endsWith(".quyang-sync-index.json")) {
+      response.writeHead(200, { "Content-Type": "application/json" }).end(JSON.stringify({
+        version: 1,
+        revision: "old-windows-index",
+        notes: {
+          [roundedId]: {
+            id: roundedId,
+            fileName: "事故中队垫钱.md",
+            versionHash: "old",
+            updatedAt: 1000
+          }
+        }
+      }));
+      return;
+    }
+    if (request.method === "GET") {
+      response.writeHead(200, { "Content-Type": "text/markdown" }).end([
+        "<!-- quyang-note",
+        "version=1",
+        `id=${exactId}`,
+        `title=${encodedTitle("事故中队垫钱")}`,
+        "updated-at=2000",
+        "trashed=false",
+        "-->",
+        "",
+        "# 事故中队垫钱",
+        "",
+        "精确 ID 正文"
+      ].join("\n"));
+      return;
+    }
+    if (request.method === "PUT") {
+      response.writeHead(201).end();
+      return;
+    }
+    response.writeHead(404).end();
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  try {
+    const { port } = server.address();
+    const result = await syncNotes(
+      { fileUrl: `http://127.0.0.1:${port}/notes/`, username: "u", password: "p" },
+      [],
+      {},
+      {
+        revision: "old-windows-index",
+        notes: {
+          [roundedId]: {
+            id: roundedId,
+            fileName: "事故中队垫钱.md",
+            versionHash: "old",
+            updatedAt: 1000
+          }
+        }
+      }
+    );
+
+    assert.equal(result.notes.length, 1);
+    assert.equal(result.notes[0].id, exactId);
+    assert.equal(result.notes[0].bodyMarkdown, "精确 ID 正文");
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+  }
 });
 
 test("uses the same canonical hashes and three-way decisions as Android", () => {

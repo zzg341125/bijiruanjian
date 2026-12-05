@@ -269,11 +269,22 @@ object OnlineSyncManager {
                         ?: localByFileName[name]?.id
                         ?: base?.id
                     val decoded = MarkdownNoteCodec.decode(content, name) ?: return@forEach
-                    val note = expectedId?.toLongOrNull()?.let { id ->
-                        if (decoded.note.id == id) decoded.note else {
-                            decoded.note.copy(id = id)
-                        }
-                    } ?: decoded.note
+                    val format = if (content.startsWith("<!-- quyang-note")) {
+                        "quyang-note"
+                    } else {
+                        "legacy"
+                    }
+                    // Unified Markdown stores the exact 64-bit ID in the file header.
+                    // Legacy indexes may contain IDs rounded by an old Windows build.
+                    val note = if (format == "quyang-note") {
+                        decoded.note
+                    } else {
+                        expectedId?.toLongOrNull()?.let { id ->
+                            if (decoded.note.id == id) decoded.note else {
+                                decoded.note.copy(id = id)
+                            }
+                        } ?: decoded.note
+                    }
                     addRemoteVersion(
                         RemoteSyncVersion(
                             id = note.id.toString(),
@@ -286,11 +297,7 @@ object OnlineSyncManager {
                                 note.body,
                             ),
                             versionHash = SharedSyncProtocol.versionHash(note),
-                            format = if (content.startsWith("<!-- quyang-note")) {
-                                "quyang-note"
-                            } else {
-                                "legacy"
-                            },
+                            format = format,
                             updatedAt = note.updatedAt,
                         ),
                     )
@@ -300,6 +307,54 @@ object OnlineSyncManager {
                 remoteIndex.notes.values.filter { it.deleted }.forEach { entry ->
                     if (entry.fileName.isNotBlank()) remoteNamesToDelete += entry.fileName
                 }
+
+                val remoteIds = buildSet {
+                    addAll(remoteVersions.keys)
+                    addAll(
+                        remoteIndex.notes.values
+                            .filterNot { it.deleted }
+                            .map { it.id },
+                    )
+                }
+                val reservedRemoteNames = buildSet {
+                    addAll(remoteByNameMutable.keys)
+                    addAll(remoteVersions.values.map { it.fileName })
+                }.toMutableSet()
+                val indexedTombstoneFileNames = buildSet {
+                    addAll(
+                        remoteIndex.notes.values
+                            .filter { it.deleted }
+                            .map { it.fileName },
+                    )
+                    addAll(
+                        baseIndex.notes.values
+                            .filter { it.deleted }
+                            .map { it.fileName },
+                    )
+                }
+                val forcedLocalUploadFileNames = linkedMapOf<String, String>()
+                localById.values
+                    .filter { local ->
+                        !local.trashed &&
+                            local.note != null &&
+                            local.id !in remoteIds &&
+                            local.id !in baseIndex.notes &&
+                            local.fileName !in tombstoneByFileName &&
+                            local.fileName !in indexedTombstoneFileNames
+                    }
+                    .sortedBy { it.updatedAt }
+                    .forEach { local ->
+                        val note = local.note ?: return@forEach
+                        val id = local.id.toLongOrNull() ?: 0L
+                        val remoteFileName = nextAvailableMarkdownFileName(
+                            preferredName = local.fileName,
+                            title = note.title,
+                            noteId = id,
+                            usedNames = reservedRemoteNames,
+                        )
+                        forcedLocalUploadFileNames[local.id] = remoteFileName
+                        reservedRemoteNames += remoteFileName
+                    }
 
                 val supersededRemoteIds = linkedSetOf<String>()
                 val remoteByContent = linkedMapOf<String, RemoteSyncVersion>()
@@ -390,15 +445,23 @@ object OnlineSyncManager {
                     } else {
                         remoteHash != DELETED_SYNC_HASH
                     }
-                    val decision = SharedSyncProtocol.decide(
-                        baseHash = baseHash,
-                        localHash = localHash,
-                        remoteHash = remoteHash,
-                        localUpdatedAt = local?.updatedAt ?: 0,
-                        remoteUpdatedAt = remote?.updatedAt
-                            ?: remoteIndex.notes[id]?.updatedAt
-                            ?: 0,
-                    )
+                    val decision = if (
+                        id in forcedLocalUploadFileNames &&
+                        local?.note != null &&
+                        !local.trashed
+                    ) {
+                        SharedSyncWinner.LOCAL
+                    } else {
+                        SharedSyncProtocol.decide(
+                            baseHash = baseHash,
+                            localHash = localHash,
+                            remoteHash = remoteHash,
+                            localUpdatedAt = local?.updatedAt ?: 0,
+                            remoteUpdatedAt = remote?.updatedAt
+                                ?: remoteIndex.notes[id]?.updatedAt
+                                ?: 0,
+                        )
+                    }
                     if (localChanged && remoteChanged && localHash != remoteHash) {
                         conflictCount++
                     }
@@ -407,10 +470,11 @@ object OnlineSyncManager {
                         SharedSyncWinner.LOCAL -> {
                             val note = local?.note
                             if (local != null && !local.trashed && note != null) {
-                                val fileName = local.fileName.ifBlank {
-                                    MarkdownNoteCodec.fileName(note.id)
-                                }
-                                val content = localBefore[fileName]
+                                val fileName = forcedLocalUploadFileNames[id]
+                                    ?: local.fileName.ifBlank {
+                                        MarkdownNoteCodec.fileName(note.id)
+                                    }
+                                val content = localBefore[local.fileName]
                                     ?: error("读取本地便签失败：${note.title}")
                                 uploadCandidates[fileName] = content
                                 if (oldFileName.isNotBlank() && oldFileName != fileName) {
@@ -814,6 +878,16 @@ private fun putLatestLocalVersion(
     if (existing == null || candidate.updatedAt >= existing.updatedAt) {
         values[candidate.id] = candidate
     }
+}
+
+internal fun nextAvailableMarkdownFileName(
+    preferredName: String,
+    title: String,
+    noteId: Long,
+    usedNames: Set<String>,
+): String {
+    if (preferredName.isNotBlank() && preferredName !in usedNames) return preferredName
+    return MarkdownNoteCodec.fileNameForTitle(title, noteId, usedNames)
 }
 
 private fun NoteHeader.toDeletedSyncNote(): NoteEntity = withBody("")

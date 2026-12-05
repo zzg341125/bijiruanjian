@@ -713,6 +713,28 @@ function defaultNoteFileName(noteId) {
   return `note-${safeId}.md`;
 }
 
+function uniqueNoteFileName(preferredFileName, title, noteId, usedFileNames) {
+  const used = usedFileNames instanceof Set
+    ? usedFileNames
+    : new Set(usedFileNames || []);
+  const preferred = String(preferredFileName || "").trim();
+  if (preferred && !used.has(preferred)) return preferred;
+  const base = String(title || "")
+    .replace(/[\\/:*?"<>|\u0000-\u001F]/g, "_")
+    .trim()
+    .replace(/[ .]+$/g, "")
+    .slice(0, 80) || `note-${noteId}`;
+  const safeId = String(noteId || crypto.randomUUID())
+    .replace(/[\\/:*?"<>|\u0000-\u001F]/g, "_");
+  let candidate = `${base} (${safeId}).md`;
+  let suffix = 2;
+  while (used.has(candidate)) {
+    candidate = `${base} (${safeId}-${suffix}).md`;
+    suffix++;
+  }
+  return candidate;
+}
+
 async function uploadNote(config, note, preferredFileName) {
   const relativeFileName = preferredFileName || defaultNoteFileName(note.id);
   const target = new URL(encodeRelativeRemotePath(relativeFileName), config.rootUrl);
@@ -859,7 +881,11 @@ async function syncNotes(input, localNotes, previousStates = {}, previousIndex =
       updatedAt: file.updatedAt
     });
     if (!note) return null;
-    if (expectedId) note.id = expectedId;
+    // The unified Markdown header is authoritative. Older Windows indexes
+    // may contain IDs rounded across the JavaScript number boundary.
+    if (expectedId && note.sourceFormat !== "quyang-note") {
+      note.id = normalizedNoteId(expectedId, file.fileName);
+    }
     return {
       note,
       updatedAt: Number(note.updatedAt) || file.updatedAt,
@@ -1147,13 +1173,24 @@ async function syncNotes(input, localNotes, previousStates = {}, previousIndex =
   }
 
   let uploaded = 0;
+  const assignedUploadNames = new Set();
   for (const note of notesToUpload) {
     const id = String(note.id);
     const snapshot = remoteSnapshots.get(id);
     const oldFileName = snapshot?.remoteFileName || remoteIndex.notes[id]?.fileName || "";
-    const remoteFileName = note.remoteFileName || oldFileName ||
-      defaultNoteFileName(note.id);
+    const usedRemoteNames = new Set([
+      ...files.map((file) => file.fileName),
+      ...assignedUploadNames
+    ]);
+    if (oldFileName) usedRemoteNames.delete(oldFileName);
+    const remoteFileName = uniqueNoteFileName(
+      note.remoteFileName || oldFileName,
+      note.title,
+      note.id,
+      usedRemoteNames
+    );
     note.remoteFileName = remoteFileName;
+    assignedUploadNames.add(remoteFileName);
     await uploadNote(config, note, remoteFileName);
     uploaded++;
     if (oldFileName && oldFileName !== remoteFileName) {
@@ -1307,5 +1344,6 @@ module.exports = {
   noteSyncVersionHash,
   syncDecision,
   repairOversizedImageCaptionsInNotes,
-  stableNoteIdForFileName
+  stableNoteIdForFileName,
+  uniqueNoteFileName
 };

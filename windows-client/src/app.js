@@ -338,6 +338,7 @@ function sanitizeEditorHtml(html) {
 }
 
 function normalizeNote(note) {
+  note.id = String(note.id);
   if (!note.bodyMarkdown) {
     note.bodyMarkdown = note.bodyHtml
       ? htmlToMarkdown(note.bodyHtml)
