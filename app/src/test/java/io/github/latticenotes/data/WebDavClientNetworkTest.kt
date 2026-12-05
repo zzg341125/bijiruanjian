@@ -368,6 +368,38 @@ class WebDavClientNetworkTest {
     }
 
     @Test
+    fun uploadEncodesSpacesAndChineseCharactersInNoteFileNames() = runBlocking {
+        server.enqueue(MockResponse().setResponseCode(207))
+        server.enqueue(MockResponse().setResponseCode(201))
+        server.enqueue(
+            MockResponse()
+                .setResponseCode(207)
+                .setBody(
+                    """
+                    <d:multistatus xmlns:d="DAV:">
+                      <d:response><d:href>/notes/%E6%9C%AA%E5%91%BD%E5%90%8D%201.md</d:href></d:response>
+                    </d:multistatus>
+                    """.trimIndent(),
+                ),
+        )
+        val client = WebDavClient(
+            config = WebDavConfig(server.url("/notes").toString(), "user", "pass"),
+            requestSpacingMillis = 0,
+        )
+
+        val result = client.uploadMarkdownFiles(
+            linkedMapOf("未命名 1.md" to "# 未命名 1"),
+        )
+
+        assertEquals(1, result.uploadedCount)
+        assertTrue(result.failedNames.isEmpty())
+        assertEquals("PROPFIND", server.takeRequest().method)
+        val put = server.takeRequest()
+        assertEquals("PUT", put.method)
+        assertEquals("/notes/%E6%9C%AA%E5%91%BD%E5%90%8D%201.md", put.path)
+    }
+
+    @Test
     fun batchUploadStopsAfterRateLimitAndMarksRemainingFilesForRetry() = runBlocking {
         server.enqueue(MockResponse().setResponseCode(207))
         server.enqueue(MockResponse().setResponseCode(429))

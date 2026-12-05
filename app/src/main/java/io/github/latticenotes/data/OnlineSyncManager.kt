@@ -535,7 +535,11 @@ object OnlineSyncManager {
                 val uploadResult = client.uploadMarkdownFiles(uploadCandidates)
                 uploadResult.rateLimitError?.let { throw it }
                 if (uploadResult.failedNames.isNotEmpty()) {
-                    error("上传便签失败 ${uploadResult.failedNames.size} 个，下轮自动重试")
+                    val reason = uploadResult.firstErrorMessage
+                        ?.takeIf { it.isNotBlank() }
+                        ?.let { "：$it" }
+                        .orEmpty()
+                    error("上传便签失败 ${uploadResult.failedNames.size} 个$reason")
                 }
                 uploadCandidates.keys.forEach { fileName ->
                     finalIndexNotes.values.firstOrNull { it.fileName == fileName }

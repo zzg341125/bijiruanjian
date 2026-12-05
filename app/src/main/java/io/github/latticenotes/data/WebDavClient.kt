@@ -14,6 +14,7 @@ import okhttp3.Response
 import java.net.URI
 import java.net.URL
 import java.net.URLDecoder
+import java.net.URLEncoder
 import java.util.concurrent.TimeUnit
 
 private const val SYNC_FOLDER_NAME = "曲阳便签"
@@ -152,6 +153,7 @@ class WebDavClient(
         var uploadedCount = 0
         var rateLimited = false
         var rateLimitError: WebDavHttpException? = null
+        var firstError: Throwable? = null
         files.forEach { (name, content) ->
             if (rateLimited) {
                 failedNames += name
@@ -162,6 +164,7 @@ class WebDavClient(
                 uploadedCount++
             } catch (error: Throwable) {
                 failedNames += name
+                if (firstError == null) firstError = error
                 if (error is WebDavHttpException && error.isRateLimited) {
                     rateLimited = true
                     rateLimitError = error
@@ -180,6 +183,7 @@ class WebDavClient(
             failedNames = failedNames,
             remoteFiles = refreshedFiles.associateBy { it.name },
             rateLimitError = rateLimitError,
+            firstErrorMessage = firstError?.message,
         )
     }
 
@@ -346,8 +350,16 @@ class WebDavClient(
         files.distinctBy { it.name }
     }
 
-    fun markdownFileUrl(fileName: String): URL =
-        config.directoryUrl().toURI().resolve(fileName).toURL()
+    fun markdownFileUrl(fileName: String): URL {
+        val encodedPath = fileName
+            .split('/')
+            .filter { it.isNotBlank() && it != "." && it != ".." }
+            .joinToString("/") { segment ->
+                URLEncoder.encode(segment, Charsets.UTF_8.name())
+                    .replace("+", "%20")
+            }
+        return config.directoryUrl().toURI().resolve(encodedPath).toURL()
+    }
 
     private fun loadDirectoryListing(): String {
         val directory = config.directoryUrl()
@@ -585,6 +597,7 @@ data class WebDavBatchUploadResult(
     val failedNames: Set<String> = emptySet(),
     val remoteFiles: Map<String, WebDavRemoteFile> = emptyMap(),
     val rateLimitError: WebDavHttpException? = null,
+    val firstErrorMessage: String? = null,
 )
 
 data class WebDavBatchDownloadResult(
