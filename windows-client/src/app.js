@@ -914,11 +914,13 @@ async function syncWebDav({ silent = false } = {}) {
     const result = unwrapWebDavResponse(await window.quyang.syncWebDav(
       webDavConfig(),
       state.data.notes,
-      state.data.settings.webDavSyncStates || {}
+      state.data.settings.webDavSyncStates || {},
+      state.data.settings.webDavSyncIndex || null
     ));
     mergeRemoteNotes(result.notes || []);
     state.data.settings.lastWebDavSync = result.syncedAt;
     state.data.settings.webDavSyncStates = result.states || {};
+    state.data.settings.webDavSyncIndex = result.index || null;
     clearWebDavCooldown();
     await flushSave({ triggerSync: false });
     render();
@@ -1278,6 +1280,7 @@ async function initialize() {
   state.data.settings.webDavPassword ||= "";
   state.data.settings.webDavAutoSync = Boolean(state.data.settings.webDavAutoSync);
   state.data.settings.webDavSyncStates ||= {};
+  state.data.settings.webDavSyncIndex ||= null;
   state.data.settings.webDavCooldownUntil =
     Number(state.data.settings.webDavCooldownUntil) || 0;
   state.data.settings.webDavCooldownReason ||= "";

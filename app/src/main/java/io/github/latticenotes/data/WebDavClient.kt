@@ -203,6 +203,30 @@ class WebDavClient(
         }
     }
 
+    suspend fun loadSyncIndex(): String? = withContext(Dispatchers.IO) {
+        val url = config.directoryUrl().toURI().resolve(SHARED_SYNC_INDEX_FILE).toURL()
+        val request = authenticatedRequest(url).get().build()
+        client.newCall(request).execute().use { response ->
+            if (response.code == 404) return@withContext null
+            if (!response.isSuccessful) {
+                throw responseException(response, "读取同步索引失败")
+            }
+            response.body?.string() ?: error("同步索引内容为空")
+        }
+    }
+
+    suspend fun saveSyncIndex(content: String) = withContext(Dispatchers.IO) {
+        val url = config.directoryUrl().toURI().resolve(SHARED_SYNC_INDEX_FILE).toURL()
+        val request = authenticatedRequest(url)
+            .put(content.toRequestBody(JSON_MEDIA_TYPE))
+            .build()
+        client.newCall(request).execute().use { response ->
+            if (!response.isSuccessful) {
+                throw responseException(response, "保存同步索引失败")
+            }
+        }
+    }
+
     suspend fun deleteFile(url: URL) = withContext(Dispatchers.IO) {
         val request = authenticatedRequest(url).delete().build()
         client.newCall(request).execute().use { response ->
@@ -292,6 +316,9 @@ class WebDavClient(
                         relativePath.startsWith("../") ||
                         relativePath == ".."
                     ) {
+                        return@entryLoop
+                    }
+                    if (relativePath == SHARED_SYNC_INDEX_FILE) {
                         return@entryLoop
                     }
                     val remoteFile = WebDavRemoteFile(
@@ -483,6 +510,7 @@ class WebDavClient(
 
     private companion object {
         val MARKDOWN_MEDIA_TYPE = "text/markdown; charset=utf-8".toMediaType()
+        val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
         val hrefPattern = Regex(
             """<(?:[A-Za-z0-9_-]+:)?href[^>]*>(.*?)</(?:[A-Za-z0-9_-]+:)?href>""",
             setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL),

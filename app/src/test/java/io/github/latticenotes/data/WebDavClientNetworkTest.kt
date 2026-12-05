@@ -137,6 +137,7 @@ class WebDavClientNetworkTest {
                       <d:response><d:href>/notes/note-1.md</d:href></d:response>
                       <d:response><d:href>/notes/note-22.md</d:href></d:response>
                       <d:response><d:href>/notes/QQ邮箱登录授权码.md</d:href></d:response>
+                      <d:response><d:href>/notes/.quyang-sync-index.json</d:href></d:response>
                       <d:response><d:href>/notes/other.json</d:href></d:response>
                     </d:multistatus>
                     """.trimIndent(),
@@ -155,6 +156,30 @@ class WebDavClientNetworkTest {
         val request = server.takeRequest()
         assertEquals("PROPFIND", request.method)
         assertEquals("1", request.getHeader("Depth"))
+    }
+
+    @Test
+    fun loadsAndSavesTheSharedSyncIndexOutsideNoteFiles() = runBlocking {
+        server.enqueue(
+            MockResponse()
+                .setResponseCode(200)
+                .setBody("""{"version":1,"notes":{}}"""),
+        )
+        server.enqueue(MockResponse().setResponseCode(201))
+        val client = WebDavClient(
+            WebDavConfig(server.url("/notes").toString(), "user", "pass"),
+        )
+
+        assertEquals("""{"version":1,"notes":{}}""", client.loadSyncIndex())
+        client.saveSyncIndex("""{"version":1,"notes":{"42":{}}}""")
+
+        val get = server.takeRequest()
+        val put = server.takeRequest()
+        assertEquals("GET", get.method)
+        assertEquals("/notes/.quyang-sync-index.json", get.path)
+        assertEquals("PUT", put.method)
+        assertEquals("/notes/.quyang-sync-index.json", put.path)
+        assertTrue(put.getHeader("Content-Type")!!.startsWith("application/json"))
     }
 
     @Test

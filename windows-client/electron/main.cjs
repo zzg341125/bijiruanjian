@@ -44,6 +44,7 @@ async function loadData() {
         webDavPassword: "",
         webDavAutoSync: false,
         webDavSyncStates: {},
+        webDavSyncIndex: null,
         autoUpdateEnabled: true
       }
     };
@@ -217,8 +218,8 @@ async function runWebDav(action) {
 
 ipcMain.handle("webdav:test", (_event, config) =>
   runWebDav(() => webdav.testConnection(config)));
-ipcMain.handle("webdav:sync", (_event, config, notes, states) =>
-  runWebDav(() => webdav.syncNotes(config, notes, states)));
+ipcMain.handle("webdav:sync", (_event, config, notes, states, index) =>
+  runWebDav(() => webdav.syncNotes(config, notes, states, index)));
 ipcMain.handle("webdav:download", (_event, config) =>
   runWebDav(() => webdav.downloadNotes(config)));
 

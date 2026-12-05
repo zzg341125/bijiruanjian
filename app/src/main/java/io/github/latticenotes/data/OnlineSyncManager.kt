@@ -65,233 +65,529 @@ object OnlineSyncManager {
                 val remoteByName = remoteFiles.associateBy { it.name }
                 val localBefore = repository.getAllMarkdownFiles()
                 val states = repository.getMarkdownSyncStates().toMutableMap()
-                val allNames = buildSet {
-                    addAll(remoteByName.keys)
-                    addAll(localBefore.keys)
-                    addAll(states.keys)
+                val headers = repository.getAllNoteHeaders()
+                val remoteNames = repository.getRemoteFileNames()
+                val localDocuments = localBefore.mapValues { (name, content) ->
+                    MarkdownNoteCodec.decode(content, name)
                 }
-                val plannedActions = allNames.associateWith { name ->
-                    ObsidianSyncPlanner.plan(
-                        localHash = localBefore[name]?.sha256(),
-                        remoteFingerprint = remoteByName[name]?.fingerprint,
-                        previous = states[name],
-                    )
-                }
-                val duplicateTitleNames = if (repairDuplicateTitles) {
-                    duplicateTitleFileNames(localBefore)
-                } else {
-                    emptySet<String>()
-                }
-                val actions = plannedActions.mapValues { (name, action) ->
-                    if (
-                        name in duplicateTitleNames &&
-                        remoteByName[name] == null &&
-                        action == ObsidianSyncAction.DELETE_LOCAL
-                    ) {
-                        ObsidianSyncAction.UPLOAD
-                    } else {
-                        action
-                    }
-                }
-                val plannedDeletionCount = actions.values.count {
-                    it == ObsidianSyncAction.DELETE_LOCAL ||
-                        it == ObsidianSyncAction.DELETE_REMOTE
-                }
-                if (
-                    ObsidianSyncSafety.shouldBlockDeletions(
-                        plannedDeletionCount,
-                        allNames.size,
-                    )
-                ) {
-                    return@runCatching buildString {
-                        append("同步已暂停：本轮计划删除 $plannedDeletionCount/")
-                        append("${allNames.size} 个文件，超过删除保护阈值。")
-                        append("请检查 WebDAV 目录是否为空或同步地址是否正确。")
-                    }
-                }
-                val importedNames = mutableSetOf<String>()
-                val failedRemoteNames = mutableSetOf<String>()
-                val successfulDownloadNames = mutableSetOf<String>()
-                val localConflictWinners = mutableSetOf<String>()
-                var conflictCount = 0
-                var conflictCopies = 0
-                suspend fun importRemote(
-                    name: String,
-                    document: DecodedMarkdownNote,
-                    forceOverwrite: Boolean,
-                ): Boolean {
-                    val result = runCatching {
-                        repository.importMarkdownDocuments(
-                            listOf(MarkdownNoteImport(name, document)),
-                            forceOverwrite = forceOverwrite,
+                var baseIndex = repository.getMarkdownSyncIndex() ?: SharedSyncIndex()
+                if (baseIndex.notes.isEmpty()) {
+                    val derived = linkedMapOf<String, SharedSyncEntry>()
+                    states.forEach { (name, state) ->
+                        val local = localDocuments[name]?.note
+                            ?: headers.firstOrNull { remoteNames[it.id] == name }?.let { header ->
+                                header.toDeletedSyncNote()
+                            }
+                            ?: return@forEach
+                        val localHash = if (local.trashed) {
+                            DELETED_SYNC_HASH
+                        } else {
+                            SharedSyncProtocol.versionHash(local)
+                        }
+                        val unchanged = if (state.localHash.isNotBlank()) {
+                            if (local.trashed) {
+                                true
+                            } else {
+                                localBefore[name]?.sha256() == state.localHash
+                            }
+                        } else {
+                            false
+                        }
+                        if (!unchanged) return@forEach
+                        derived[local.id.toString()] = SharedSyncEntry(
+                            id = local.id.toString(),
+                            fileName = name,
+                            fingerprint = state.remoteFingerprint,
+                            contentHash = SharedSyncProtocol.contentHash(
+                                local.title,
+                                local.body,
+                            ),
+                            versionHash = localHash,
+                            updatedAt = local.updatedAt,
                         )
                     }
-                    if (result.isFailure) failedRemoteNames += name
-                    return result.isSuccess
+                    baseIndex = SharedSyncIndex(notes = derived)
+                }
+                val remoteIndex = client.loadSyncIndex()?.let {
+                    SharedSyncProtocol.indexFromJson(it)
+                } ?: SharedSyncIndex()
+                if (
+                    baseIndex.revision.isNotBlank() &&
+                    baseIndex.notes.isNotEmpty() &&
+                    remoteIndex.notes.isEmpty() &&
+                    remoteFiles.isEmpty() &&
+                    localDocuments.isNotEmpty()
+                ) {
+                    return@runCatching "同步已暂停：远端目录为空，但本地仍有便签。" +
+                        "请检查 WebDAV 地址，确认无误后可重新同步。"
                 }
 
-                actions.filterValues { it == ObsidianSyncAction.CLEAN_HISTORY }
-                    .keys
-                    .forEach(states::remove)
-
-                val filesToDownload = actions
-                    .filterValues {
-                        it == ObsidianSyncAction.DOWNLOAD || it == ObsidianSyncAction.CONFLICT
-                    }
-                    .keys
-                    .mapNotNull(remoteByName::get)
-                val downloadResult = client.downloadMarkdownFiles(filesToDownload)
-                downloadResult.rateLimitError?.let { throw it }
-                failedRemoteNames += downloadResult.failedNames
-                downloadResult.contents.forEach { (name, content) ->
-                    val remote = remoteByName[name] ?: return@forEach
-                    val contentHash = content.sha256()
-                    val localContent = localBefore[name]
-                    if (localContent != null && localContent.sha256() == contentHash) {
-                        successfulDownloadNames += name
-                        return@forEach
-                    }
-
-                    val remoteDocument = MarkdownNoteCodec.decode(content, remote.name)
-                    when (actions[name]) {
-                        ObsidianSyncAction.DOWNLOAD -> {
-                            if (remoteDocument != null) {
-                                if (importRemote(name, remoteDocument, forceOverwrite = true)) {
-                                    importedNames += name
-                                    successfulDownloadNames += name
-                                }
-                            }
-                        }
-                        ObsidianSyncAction.CONFLICT -> {
-                            conflictCount++
-                            val localDocument = localContent?.let {
-                                MarkdownNoteCodec.decode(it, name)
-                            }
-                            if (remoteDocument == null) {
-                                localConflictWinners += name
-                            } else {
-                                val localUpdatedAt =
-                                    localDocument?.note?.updatedAt ?: Long.MIN_VALUE
-                                val remoteUpdatedAt = remoteDocument.note.updatedAt
-                                when (
-                                    ObsidianSyncPlanner.resolveConflict(
-                                        localUpdatedAt,
-                                        remoteUpdatedAt,
-                                    )
-                                ) {
-                                    ObsidianConflictResolution.KEEP_REMOTE -> {
-                                        if (
-                                            importRemote(
-                                                name,
-                                                remoteDocument,
-                                                forceOverwrite = true,
-                                            )
-                                        ) {
-                                            importedNames += name
-                                            successfulDownloadNames += name
-                                        }
-                                    }
-                                    ObsidianConflictResolution.KEEP_LOCAL -> {
-                                        localConflictWinners += name
-                                    }
-                                    ObsidianConflictResolution.KEEP_BOTH -> {
-                                        localDocument?.note?.id?.let {
-                                            repository.duplicateNote(it)
-                                        }
-                                        if (
-                                            importRemote(
-                                                name,
-                                                remoteDocument,
-                                                forceOverwrite = true,
-                                            )
-                                        ) {
-                                            importedNames += name
-                                            successfulDownloadNames += name
-                                            conflictCopies++
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                        else -> Unit
-                    }
-                }
-
-                val deleteLocalNames = actions
-                    .filterValues { it == ObsidianSyncAction.DELETE_LOCAL }
-                    .keys
-                var deletedLocalCount = 0
-                deleteLocalNames.forEach { name ->
-                    val noteId = localBefore[name]?.let {
-                        MarkdownNoteCodec.decode(it, name)?.note?.id
-                    } ?: return@forEach
-                    repository.moveToTrashFromRemote(noteId)
-                    states.remove(name)
-                    deletedLocalCount++
-                }
-
-                var deletedRemoteCount = 0
-                for (name in actions.filterValues {
-                    it == ObsidianSyncAction.DELETE_REMOTE
-                }.keys) {
-                    val result = runCatching {
-                        client.deleteFile(client.markdownFileUrl(name))
-                    }
-                    if (result.isSuccess) {
-                        states.remove(name)
-                        deletedRemoteCount++
-                    } else {
-                        failedRemoteNames += name
-                        if (
-                            (result.exceptionOrNull() as? WebDavHttpException)
-                                ?.isRateLimited == true
-                        ) {
-                            break
-                        }
-                    }
-                }
-
-                val localAfter = repository.getAllMarkdownFiles()
-                successfulDownloadNames.forEach { name ->
-                    val remote = remoteByName[name] ?: return@forEach
-                    val localHash = localAfter[name]?.sha256()
-                        ?: downloadResult.contents[name]?.sha256()
-                        ?: return@forEach
-                    states[name] = MarkdownSyncState(remote.fingerprint, localHash)
-                }
-
-                val localNamesToUpload = buildSet {
-                    addAll(
-                        actions.filterValues { it == ObsidianSyncAction.UPLOAD }.keys,
-                    )
-                    addAll(localConflictWinners)
-                    addAll(
-                        ObsidianSyncPlanner.newLocalUploadNames(
-                            localBefore = localBefore.keys,
-                            localAfter = localAfter.keys,
-                            downloadedFromRemote = successfulDownloadNames,
+                val localById = linkedMapOf<String, LocalSyncVersion>()
+                localDocuments.forEach { (fileName, document) ->
+                    val note = document?.note ?: return@forEach
+                    if (note.syncAsBinary) return@forEach
+                    putLatestLocalVersion(
+                        localById,
+                        LocalSyncVersion(
+                            id = note.id.toString(),
+                            fileName = fileName,
+                            note = note,
+                            document = document,
+                            contentHash = SharedSyncProtocol.contentHash(
+                                note.title,
+                                note.body,
+                            ),
+                            versionHash = SharedSyncProtocol.versionHash(note),
+                            updatedAt = note.updatedAt,
+                            trashed = note.trashed,
                         ),
                     )
                 }
-                val uploadCandidates = linkedMapOf<String, String>()
-                localNamesToUpload.forEach { name ->
-                    val content = localAfter[name] ?: return@forEach
-                    if (name !in failedRemoteNames) uploadCandidates[name] = content
+                headers.filter { it.trashed && !it.syncAsBinary }.forEach { header ->
+                    val fileName = remoteNames[header.id].orEmpty()
+                    putLatestLocalVersion(
+                        localById,
+                        LocalSyncVersion(
+                            id = header.id.toString(),
+                            fileName = fileName,
+                            note = header.toDeletedSyncNote(),
+                            document = null,
+                            contentHash = "",
+                            versionHash = DELETED_SYNC_HASH,
+                            updatedAt = header.updatedAt,
+                            trashed = true,
+                        ),
+                    )
                 }
-                val uploadResult = client.uploadMarkdownFiles(uploadCandidates)
-                uploadResult.rateLimitError?.let { throw it }
-                uploadCandidates.forEach { (name, content) ->
-                    if (name !in uploadResult.failedNames) {
-                        states[name] = MarkdownSyncState(
-                            remoteFingerprint =
-                                uploadResult.remoteFiles[name]?.fingerprint.orEmpty(),
-                            localHash = content.sha256(),
+                val localByFileName = localById.values
+                    .filter { !it.trashed && it.fileName.isNotBlank() }
+                    .associateBy { it.fileName }
+                val tombstoneByFileName = localById.values
+                    .filter { it.trashed && it.fileName.isNotBlank() }
+                    .associateBy { it.fileName }
+                val indexByFileName = remoteIndex.notes.values
+                    .filter { !it.deleted && it.fileName.isNotBlank() }
+                    .associateBy { it.fileName }
+                val baseByFileName = baseIndex.notes.values
+                    .filter { !it.deleted && it.fileName.isNotBlank() }
+                    .associateBy { it.fileName }
+
+                val remoteByNameMutable = remoteByName.toMutableMap()
+                val remoteNamesToDelete = linkedSetOf<String>()
+                val duplicateRemoteFiles = linkedSetOf<String>()
+                val remoteVersions = linkedMapOf<String, RemoteSyncVersion>()
+                val filesToDownload = linkedSetOf<WebDavRemoteFile>()
+                var downloaded = 0
+
+                fun addRemoteVersion(version: RemoteSyncVersion) {
+                    val existing = remoteVersions[version.id]
+                    if (
+                        existing == null ||
+                        version.updatedAt >= existing.updatedAt ||
+                        (
+                            version.updatedAt == existing.updatedAt &&
+                            localById[version.id]?.fileName == version.fileName
                         )
+                    ) {
+                        existing?.fileName?.takeIf { it != version.fileName }
+                            ?.let(duplicateRemoteFiles::add)
+                        remoteVersions[version.id] = version
+                    } else {
+                        duplicateRemoteFiles += version.fileName
                     }
                 }
-                val failedNames = (failedRemoteNames + uploadResult.failedNames).toSet()
+
+                remoteByNameMutable.values.forEach { file ->
+                    val tombstone = tombstoneByFileName[file.name]
+                    if (tombstone != null) {
+                        remoteNamesToDelete += file.name
+                        return@forEach
+                    }
+                    val remoteEntry = indexByFileName[file.name]
+                    val baseEntry = baseByFileName[file.name]
+                    val local = localByFileName[file.name]
+                        ?: remoteEntry?.let { localById[it.id] }
+                        ?: baseEntry?.let { localById[it.id] }
+                    val preferredEntry = when {
+                        remoteEntry != null &&
+                            remoteEntry.fingerprint == file.fingerprint &&
+                            remoteEntry.versionHash == local?.versionHash -> remoteEntry
+                        remoteIndex.notes.isEmpty() &&
+                            baseEntry != null &&
+                            baseEntry.fingerprint == file.fingerprint &&
+                            baseEntry.versionHash == local?.versionHash -> baseEntry
+                        else -> null
+                    }
+                    if (local != null && preferredEntry != null) {
+                        val note = local.note
+                        if (note != null) {
+                            addRemoteVersion(
+                                RemoteSyncVersion(
+                                    id = preferredEntry.id,
+                                    fileName = file.name,
+                                    fingerprint = file.fingerprint,
+                                    note = note,
+                                    document = local.document,
+                                    contentHash = preferredEntry.contentHash
+                                        .ifBlank { local.contentHash },
+                                    versionHash = preferredEntry.versionHash,
+                                    updatedAt = preferredEntry.updatedAt
+                                        .takeIf { it > 0 } ?: local.updatedAt,
+                                ),
+                            )
+                        }
+                    } else {
+                        filesToDownload += file
+                    }
+                }
+
+                val downloadResult = client.downloadMarkdownFiles(filesToDownload.toList())
+                downloadResult.rateLimitError?.let { throw it }
+                if (downloadResult.failedNames.isNotEmpty()) {
+                    error("下载远端便签失败 ${downloadResult.failedNames.size} 个，下轮自动重试")
+                }
+                downloadResult.contents.forEach { (name, content) ->
+                    val file = remoteByNameMutable[name] ?: return@forEach
+                    val indexed = indexByFileName[name]
+                    val base = baseByFileName[name]
+                    val expectedId = indexed?.id
+                        ?: localByFileName[name]?.id
+                        ?: base?.id
+                    val decoded = MarkdownNoteCodec.decode(content, name) ?: return@forEach
+                    val note = expectedId?.toLongOrNull()?.let { id ->
+                        if (decoded.note.id == id) decoded.note else {
+                            decoded.note.copy(id = id)
+                        }
+                    } ?: decoded.note
+                    addRemoteVersion(
+                        RemoteSyncVersion(
+                            id = note.id.toString(),
+                            fileName = name,
+                            fingerprint = file.fingerprint,
+                            note = note,
+                            document = decoded.copy(note = note),
+                            contentHash = SharedSyncProtocol.contentHash(
+                                note.title,
+                                note.body,
+                            ),
+                            versionHash = SharedSyncProtocol.versionHash(note),
+                            updatedAt = note.updatedAt,
+                        ),
+                    )
+                    downloaded++
+                }
+
+                remoteIndex.notes.values.filter { it.deleted }.forEach { entry ->
+                    if (entry.fileName.isNotBlank()) remoteNamesToDelete += entry.fileName
+                }
+
+                val supersededRemoteIds = linkedSetOf<String>()
+                val remoteByContent = linkedMapOf<String, RemoteSyncVersion>()
+                remoteVersions.values.toList().forEach { remote ->
+                    if (remote.contentHash.isBlank()) return@forEach
+                    val existing = remoteByContent[remote.contentHash]
+                    if (existing == null) {
+                        remoteByContent[remote.contentHash] = remote
+                        return@forEach
+                    }
+                    val keepRemote = remote.updatedAt >= existing.updatedAt
+                    val loser = if (keepRemote) existing else remote
+                    remoteVersions.remove(loser.id)
+                    supersededRemoteIds += loser.id
+                    duplicateRemoteFiles += loser.fileName
+                    if (keepRemote) remoteByContent[remote.contentHash] = remote
+                }
+
+                val supersededLocalIds = linkedSetOf<String>()
+                localById.values.filter { !it.trashed }.forEach { local ->
+                    if (local.contentHash.isBlank()) return@forEach
+                    val remote = remoteByContent[local.contentHash] ?: return@forEach
+                    if (remote.id == local.id) return@forEach
+                    if (local.updatedAt > remote.updatedAt) {
+                        remoteVersions.remove(remote.id)
+                        supersededRemoteIds += remote.id
+                        remoteVersions[local.id] = remote.copy(
+                            id = local.id,
+                            note = local.note ?: remote.note,
+                            document = local.document ?: remote.document,
+                            contentHash = local.contentHash,
+                            versionHash = local.versionHash,
+                            updatedAt = local.updatedAt,
+                        )
+                        remoteByContent[local.contentHash] =
+                            remoteVersions.getValue(local.id)
+                        duplicateRemoteFiles.remove(remote.fileName)
+                    } else {
+                        supersededLocalIds += local.id
+                    }
+                }
+
+                val unionIds = buildSet {
+                    addAll(baseIndex.notes.keys)
+                    addAll(remoteIndex.notes.keys)
+                    addAll(remoteVersions.keys)
+                    addAll(supersededRemoteIds)
+                    addAll(localById.keys)
+                    addAll(supersededLocalIds)
+                }
+                val finalIndexNotes = linkedMapOf<String, SharedSyncEntry>()
+                val finalNotes = linkedMapOf<String, NoteEntity>()
+                val uploadCandidates = linkedMapOf<String, String>()
+                val documentsToImport = linkedMapOf<String, DecodedMarkdownNote>()
+                val localIdsForDuplicates = linkedSetOf<Long>()
+                var importedCount = 0
+                var deletedLocalCount = 0
+                var conflictCount = 0
+
+                unionIds.forEach { id ->
+                    if (id in supersededRemoteIds) {
+                        val old = remoteIndex.notes[id] ?: baseIndex.notes[id]
+                        old?.fileName?.takeIf { it in remoteByNameMutable }
+                            ?.let(duplicateRemoteFiles::add)
+                        return@forEach
+                    }
+                    if (id in supersededLocalIds) return@forEach
+
+                    val local = localById[id]
+                    val remote = remoteVersions[id]
+                    val base = baseIndex.notes[id]
+                    val oldFileName = remote?.fileName
+                        ?: remoteIndex.notes[id]?.fileName
+                        ?: base?.fileName
+                        ?: local?.fileName
+                        ?: ""
+                    val localHash = local?.versionHash ?: DELETED_SYNC_HASH
+                    val remoteHash = remote?.versionHash ?: DELETED_SYNC_HASH
+                    val baseHash = base?.let {
+                        if (it.deleted) DELETED_SYNC_HASH else it.versionHash
+                    }.orEmpty()
+                    val localChanged = if (baseHash.isNotBlank()) {
+                        localHash != baseHash
+                    } else {
+                        localHash != DELETED_SYNC_HASH
+                    }
+                    val remoteChanged = if (baseHash.isNotBlank()) {
+                        remoteHash != baseHash
+                    } else {
+                        remoteHash != DELETED_SYNC_HASH
+                    }
+                    val decision = SharedSyncProtocol.decide(
+                        baseHash = baseHash,
+                        localHash = localHash,
+                        remoteHash = remoteHash,
+                        localUpdatedAt = local?.updatedAt ?: 0,
+                        remoteUpdatedAt = remote?.updatedAt
+                            ?: remoteIndex.notes[id]?.updatedAt
+                            ?: 0,
+                    )
+                    if (localChanged && remoteChanged && localHash != remoteHash) {
+                        conflictCount++
+                    }
+
+                    when (decision) {
+                        SharedSyncWinner.LOCAL -> {
+                            val note = local?.note
+                            if (local != null && !local.trashed && note != null) {
+                                val fileName = local.fileName.ifBlank {
+                                    MarkdownNoteCodec.fileName(note.id)
+                                }
+                                val content = localBefore[fileName]
+                                    ?: error("读取本地便签失败：${note.title}")
+                                uploadCandidates[fileName] = content
+                                if (oldFileName.isNotBlank() && oldFileName != fileName) {
+                                    remoteNamesToDelete += oldFileName
+                                }
+                                finalIndexNotes[id] = SharedSyncEntry(
+                                    id = id,
+                                    fileName = fileName,
+                                    contentHash = local.contentHash,
+                                    versionHash = local.versionHash,
+                                    updatedAt = local.updatedAt,
+                                )
+                                finalNotes[id] = note
+                            } else {
+                                val deletedAt = local?.updatedAt
+                                    ?.takeIf { it > 0 }
+                                    ?: remoteIndex.notes[id]?.deletedAt
+                                    ?: System.currentTimeMillis()
+                                if (oldFileName.isNotBlank()) {
+                                    remoteNamesToDelete += oldFileName
+                                }
+                                finalIndexNotes[id] = SharedSyncEntry(
+                                    id = id,
+                                    fileName = oldFileName,
+                                    versionHash = DELETED_SYNC_HASH,
+                                    updatedAt = deletedAt,
+                                    deleted = true,
+                                    deletedAt = deletedAt,
+                                )
+                                local?.note?.let { finalNotes[id] = it.copy(trashed = true) }
+                            }
+                        }
+                        SharedSyncWinner.REMOTE -> {
+                            if (remote != null) {
+                                val document = remote.document
+                                if (document != null) {
+                                    val note = remote.note.copy(
+                                        id = id.toLong(),
+                                    )
+                                    documentsToImport[remote.fileName] =
+                                        document.copy(note = note)
+                                }
+                                finalIndexNotes[id] = SharedSyncEntry(
+                                    id = id,
+                                    fileName = remote.fileName,
+                                    fingerprint = remote.fingerprint,
+                                    contentHash = remote.contentHash,
+                                    versionHash = remote.versionHash,
+                                    updatedAt = remote.updatedAt,
+                                )
+                                finalNotes[id] = remote.note
+                            } else {
+                                val localNote = local?.note
+                                if (
+                                    localNote != null &&
+                                    !localNote.trashed &&
+                                    oldFileName.isNotBlank()
+                                ) {
+                                    repository.moveToTrashFromRemote(localNote.id)
+                                    deletedLocalCount++
+                                    finalNotes[id] = localNote.copy(
+                                        trashed = true,
+                                        deletedAt = System.currentTimeMillis(),
+                                    )
+                                    remoteNamesToDelete += oldFileName
+                                }
+                                val deletedAt = remoteIndex.notes[id]?.deletedAt
+                                    ?.takeIf { it > 0 }
+                                    ?: System.currentTimeMillis()
+                                finalIndexNotes[id] = SharedSyncEntry(
+                                    id = id,
+                                    fileName = oldFileName,
+                                    versionHash = DELETED_SYNC_HASH,
+                                    updatedAt = deletedAt,
+                                    deleted = true,
+                                    deletedAt = deletedAt,
+                                )
+                            }
+                        }
+                        SharedSyncWinner.SAME -> {
+                            if (local != null) {
+                                finalNotes[id] = local.note!!
+                                if (local.trashed) {
+                                    val deletedAt = remoteIndex.notes[id]?.deletedAt
+                                        ?.takeIf { it > 0 }
+                                        ?: local.updatedAt
+                                    finalIndexNotes[id] = SharedSyncEntry(
+                                        id = id,
+                                        fileName = oldFileName,
+                                        versionHash = DELETED_SYNC_HASH,
+                                        updatedAt = deletedAt,
+                                        deleted = true,
+                                        deletedAt = deletedAt,
+                                    )
+                                } else {
+                                    finalIndexNotes[id] = SharedSyncEntry(
+                                        id = id,
+                                        fileName = local.fileName,
+                                        fingerprint = remote?.fingerprint.orEmpty(),
+                                        contentHash = local.contentHash,
+                                        versionHash = local.versionHash,
+                                        updatedAt = local.updatedAt,
+                                    )
+                                }
+                            } else if (remote != null) {
+                                finalNotes[id] = remote.note
+                                finalIndexNotes[id] = SharedSyncEntry(
+                                    id = id,
+                                    fileName = remote.fileName,
+                                    fingerprint = remote.fingerprint,
+                                    contentHash = remote.contentHash,
+                                    versionHash = remote.versionHash,
+                                    updatedAt = remote.updatedAt,
+                                )
+                            }
+                        }
+                    }
+                }
+
+                supersededLocalIds.forEach { id ->
+                    val local = localById[id] ?: return@forEach
+                    local.note?.id?.let(localIdsForDuplicates::add)
+                    if (local.fileName in remoteByNameMutable) {
+                        remoteNamesToDelete += local.fileName
+                    }
+                    val deletedAt = System.currentTimeMillis()
+                    finalIndexNotes[id] = SharedSyncEntry(
+                        id = id,
+                        fileName = local.fileName,
+                        versionHash = DELETED_SYNC_HASH,
+                        updatedAt = deletedAt,
+                        deleted = true,
+                        deletedAt = deletedAt,
+                    )
+                }
+
+                val uploadResult = client.uploadMarkdownFiles(uploadCandidates)
+                uploadResult.rateLimitError?.let { throw it }
+                if (uploadResult.failedNames.isNotEmpty()) {
+                    error("上传便签失败 ${uploadResult.failedNames.size} 个，下轮自动重试")
+                }
+                uploadCandidates.keys.forEach { fileName ->
+                    finalIndexNotes.values.firstOrNull { it.fileName == fileName }
+                        ?.let { entry ->
+                            finalIndexNotes[entry.id] = entry.copy(
+                                fingerprint = uploadResult.remoteFiles[fileName]
+                                    ?.fingerprint.orEmpty(),
+                            )
+                        }
+                }
+
+                documentsToImport.forEach { (fileName, document) ->
+                    repository.importMarkdownDocuments(
+                        listOf(
+                            MarkdownNoteImport(
+                                fileName = fileName,
+                                document = document,
+                            ),
+                        ),
+                        forceOverwrite = true,
+                    )
+                    importedCount++
+                }
+                localIdsForDuplicates.forEach { repository.moveToTrash(it) }
+
+                val finalIndex = SharedSyncIndex(
+                    updatedAt = finalIndexNotes.values.maxOfOrNull {
+                        if (it.deleted) it.deletedAt.coerceAtLeast(it.updatedAt) else it.updatedAt
+                    } ?: 0,
+                    notes = finalIndexNotes,
+                )
+                client.saveSyncIndex(SharedSyncProtocol.indexToJson(finalIndex))
+                repository.saveMarkdownSyncIndex(finalIndex)
+
+                val retainedRemoteNames = finalIndexNotes.values
+                    .filter { !it.deleted && it.fileName.isNotBlank() }
+                    .mapTo(linkedSetOf()) { it.fileName }
+                var deletedRemoteCount = 0
+                (remoteNamesToDelete + duplicateRemoteFiles).forEach { fileName ->
+                    if (fileName.isBlank() || fileName in retainedRemoteNames) return@forEach
+                    client.deleteFile(client.markdownFileUrl(fileName))
+                    deletedRemoteCount++
+                }
+
+                states.clear()
+                finalIndexNotes.values
+                    .filter { !it.deleted && it.fileName.isNotBlank() }
+                    .forEach { entry ->
+                        states[entry.fileName] = MarkdownSyncState(
+                            remoteFingerprint = entry.fingerprint,
+                            localHash = (localBefore[entry.fileName] ?: "")
+                                .sha256(),
+                        )
+                    }
                 repository.saveMarkdownSyncStates(states)
-                if (repairDuplicateTitles && failedNames.isEmpty()) {
+                if (repairDuplicateTitles) {
                     repository.markDuplicateTitleUploadsRepaired()
                 }
                 val binaryResult = syncBinaryFiles(client, repository)
@@ -301,16 +597,13 @@ object OnlineSyncManager {
                     if (client.skippedNonNoteFileCount > 0) {
                         append("，附件文件 ${client.skippedNonNoteFileCount} 个")
                     }
-                    append("，导入/更新 ${importedNames.size} 个")
+                    append("，导入/更新 $importedCount 个")
                     append("，上传 ${uploadResult.uploadedCount} 个")
+                    append("，下载 $downloaded 个")
                     append("，附件导入/更新 ${binaryResult.importedCount} 个")
                     append("，冲突 $conflictCount 个")
-                    if (conflictCopies > 0) append("（保留 $conflictCopies 个副本）")
                     append("，删除本地 $deletedLocalCount 个")
                     append("、远端 $deletedRemoteCount 个")
-                    if (failedNames.isNotEmpty()) {
-                        append("，失败 ${failedNames.size} 个，下轮自动重试")
-                    }
                     if (binaryResult.failedCount > 0) {
                         append("，附件失败 ${binaryResult.failedCount} 个")
                     }
@@ -370,6 +663,9 @@ object OnlineSyncManager {
     ): BinarySyncResult {
         val remoteByName = client.binaryFiles.associateBy { it.name }
         val states = repository.getBinarySyncStates().toMutableMap()
+        states.remove(SHARED_SYNC_INDEX_FILE)?.let { legacyState ->
+            repository.moveBinaryToTrash(legacyState.noteId)
+        }
         val allNames = buildSet {
             addAll(remoteByName.keys)
             addAll(states.keys)
@@ -457,6 +753,40 @@ object OnlineSyncManager {
             .digest(this)
             .joinToString("") { "%02x".format(it) }
 }
+
+private data class LocalSyncVersion(
+    val id: String,
+    val fileName: String,
+    val note: NoteEntity?,
+    val document: DecodedMarkdownNote?,
+    val contentHash: String,
+    val versionHash: String,
+    val updatedAt: Long,
+    val trashed: Boolean,
+)
+
+private data class RemoteSyncVersion(
+    val id: String,
+    val fileName: String,
+    val fingerprint: String,
+    val note: NoteEntity,
+    val document: DecodedMarkdownNote?,
+    val contentHash: String,
+    val versionHash: String,
+    val updatedAt: Long,
+)
+
+private fun putLatestLocalVersion(
+    values: MutableMap<String, LocalSyncVersion>,
+    candidate: LocalSyncVersion,
+) {
+    val existing = values[candidate.id]
+    if (existing == null || candidate.updatedAt >= existing.updatedAt) {
+        values[candidate.id] = candidate
+    }
+}
+
+private fun NoteHeader.toDeletedSyncNote(): NoteEntity = withBody("")
 
 private data class BinarySyncResult(
     val importedCount: Int,

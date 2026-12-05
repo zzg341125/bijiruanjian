@@ -104,7 +104,7 @@ class NotesRepository(
 
     suspend fun moveToTrash(id: Long) {
         dao.moveToTrash(id)
-        deleteMarkdownMirror(id)
+        deleteMarkdownMirror(id, keepRemoteName = true)
     }
 
     suspend fun restore(id: Long) {
@@ -511,7 +511,7 @@ class NotesRepository(
     suspend fun getAllMarkdownFiles(): Map<String, String> = withContext(Dispatchers.IO) {
         val headers = dao.getAllNoteHeaders()
         headers.filter { it.trashed }.forEach {
-            deleteMarkdownMirror(it.id, notifySync = false)
+            deleteMarkdownMirror(it.id, notifySync = false, keepRemoteName = true)
         }
         headers.filterNot { it.trashed || it.syncAsBinary }
             .forEach { writeMarkdownMirror(it.id, notifySync = false) }
@@ -551,6 +551,27 @@ class NotesRepository(
                         .joinToString("|", transform = ::encodeStateValue)
                 },
             )
+        }
+
+    suspend fun getAllNoteHeaders(): List<NoteHeader> = withContext(Dispatchers.IO) {
+        dao.getAllNoteHeaders()
+    }
+
+    suspend fun getRemoteFileNames(): Map<Long, String> = withContext(Dispatchers.IO) {
+        readRemoteFileNames()
+    }
+
+    suspend fun getMarkdownSyncIndex(): SharedSyncIndex? = withContext(Dispatchers.IO) {
+        val file = File(markdownDirectory(), SHARED_SYNC_INDEX_FILE_LOCAL)
+        if (!file.isFile) return@withContext null
+        SharedSyncProtocol.indexFromJson(file.readText())
+    }
+
+    suspend fun saveMarkdownSyncIndex(index: SharedSyncIndex) =
+        withContext(Dispatchers.IO) {
+            val directory = markdownDirectory().apply { mkdirs() }
+            File(directory, SHARED_SYNC_INDEX_FILE_LOCAL)
+                .writeText(SharedSyncProtocol.indexToJson(index))
         }
 
     suspend fun importMarkdownDocuments(
@@ -890,11 +911,12 @@ class NotesRepository(
     private suspend fun deleteMarkdownMirror(
         noteId: Long,
         notifySync: Boolean = true,
+        keepRemoteName: Boolean = false,
     ) {
         withContext(Dispatchers.IO) {
             File(markdownDirectory(), markdownFileName(noteId)).delete()
             val names = readRemoteFileNames()
-            if (names.remove(noteId) != null) {
+            if (!keepRemoteName && names.remove(noteId) != null) {
                 writeRemoteFileNames(names)
             }
             if (notifySync) _localSyncChanges.tryEmit(Unit)
@@ -1045,6 +1067,7 @@ class NotesRepository(
         private const val MAX_EMBEDDED_ATTACHMENT_BYTES = 30L * 1024 * 1024
         private val NOTE_FILE_EXTENSIONS = setOf("md", "markdown", "txt")
         private const val REMOTE_FILE_NAMES = ".remote-file-names"
+        private const val SHARED_SYNC_INDEX_FILE_LOCAL = ".shared-sync-index.json"
         private const val SYNC_STATE_FILE = ".sync-state"
         private const val BINARY_SYNC_STATE_FILE = ".binary-sync-state"
         private const val LEGACY_YAML_REPAIRED = "legacy_yaml_frontmatter_repaired_v1"

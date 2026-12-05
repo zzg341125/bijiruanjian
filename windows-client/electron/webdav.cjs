@@ -1,11 +1,14 @@
 const crypto = require("node:crypto");
 
-const USER_AGENT = "QuyangNotes-Windows/0.11.41";
+const USER_AGENT = "QuyangNotes-Windows/0.11.42";
 const SYNC_INTERVAL_MILLIS = 10 * 60_000;
 const REQUEST_SPACING_MILLIS = 250;
 const TRAFFIC_QUOTA_COOLDOWN_MILLIS = 6 * 60 * 60_000;
 const MAX_REMOTE_DIRECTORIES = 100;
 const MAX_REMOTE_FILES = 5_000;
+const SYNC_INDEX_FILE = ".quyang-sync-index.json";
+const SYNC_INDEX_VERSION = 1;
+const DELETED_SYNC_HASH = "__deleted__";
 
 function authHeader(config) {
   const pair = `${config.username || ""}:${config.password || ""}`;
@@ -120,6 +123,7 @@ function buildFrontmatter(note) {
     `pinned: ${Boolean(note.pinned)}`,
     `trashed: ${Boolean(note.trashed)}`,
     `folderId: ${note.folderId ? JSON.stringify(note.folderId) : "null"}`,
+    `tagsBase64: ${Buffer.from(String(note.tags || ""), "utf8").toString("base64")}`,
     `bodyMarkdownBase64: ${encodedMarkdown}`,
     "---",
     "",
@@ -201,14 +205,152 @@ function noteContentHash(note) {
 }
 
 function noteSyncContentHash(note) {
-  const title = String(note?.title || "").trim().toLocaleLowerCase();
-  const body = String(note?.bodyMarkdown || "").replaceAll("\r\n", "\n");
+  const title = String(note?.title || "").trim();
+  const body = normalizeSyncBody(note?.bodyMarkdown || "");
   if (!title && !body.trim()) return "";
   return crypto.createHash("sha256")
     .update(title, "utf8")
     .update("\u0000", "utf8")
     .update(body, "utf8")
     .digest("hex");
+}
+
+function normalizeSyncBody(value) {
+  return String(value || "")
+    .replace(/\r\n?/g, "\n")
+    .trim();
+}
+
+function noteSyncVersionHash(note) {
+  if (!note || note.trashed) return DELETED_SYNC_HASH;
+  const canonical = [
+    String(note.title || "").trim(),
+    normalizeSyncBody(note.bodyMarkdown || ""),
+    Boolean(note.starred) ? "1" : "0",
+    Boolean(note.pinned) ? "1" : "0",
+    note.folderId == null ? "" : String(note.folderId),
+    String(note.tags || "")
+  ].join("\u0000");
+  return crypto.createHash("sha256")
+    .update(canonical, "utf8")
+    .digest("hex");
+}
+
+function emptySyncIndex() {
+  return {
+    version: SYNC_INDEX_VERSION,
+    revision: "",
+    updatedAt: 0,
+    notes: {}
+  };
+}
+
+function normalizeSyncIndex(value) {
+  const index = emptySyncIndex();
+  if (!value || typeof value !== "object") return index;
+  index.revision = String(value.revision || "");
+  index.updatedAt = Number(value.updatedAt) || 0;
+  for (const [id, source] of Object.entries(value.notes || {})) {
+    const normalizedId = String(source?.id || id || "").trim();
+    if (!normalizedId) continue;
+    index.notes[normalizedId] = {
+      id: normalizedId,
+      fileName: String(source?.fileName || "").trim(),
+      fingerprint: String(source?.fingerprint || ""),
+      contentHash: String(source?.contentHash || ""),
+      versionHash: String(source?.versionHash || ""),
+      updatedAt: Number(source?.updatedAt) || 0,
+      deleted: Boolean(source?.deleted),
+      deletedAt: Number(source?.deletedAt) || 0
+    };
+  }
+  return index;
+}
+
+function finalizeSyncIndex(notes) {
+  const index = emptySyncIndex();
+  const sortedEntries = Object.values(notes || {})
+    .map((note) => ({
+      id: String(note.id),
+      fileName: String(note.fileName || ""),
+      fingerprint: String(note.fingerprint || ""),
+      contentHash: String(note.contentHash || ""),
+      versionHash: String(note.versionHash || ""),
+      updatedAt: Number(note.updatedAt) || 0,
+      deleted: Boolean(note.deleted),
+      deletedAt: Number(note.deletedAt) || 0
+    }))
+    .sort((left, right) => left.id.localeCompare(right.id));
+  for (const entry of sortedEntries) {
+    index.notes[entry.id] = entry;
+  }
+  index.updatedAt = Math.max(0, ...sortedEntries.map((entry) =>
+    entry.deleted ? entry.deletedAt || entry.updatedAt : entry.updatedAt
+  ));
+  index.revision = crypto.createHash("sha256")
+    .update(JSON.stringify(sortedEntries), "utf8")
+    .digest("hex");
+  return index;
+}
+
+function syncIndexUrl(config) {
+  return new URL(SYNC_INDEX_FILE, config.rootUrl);
+}
+
+async function readSyncIndex(config) {
+  const response = await request(config, syncIndexUrl(config), { method: "GET" });
+  if (response.status === 404) return emptySyncIndex();
+  await ensureText(response, "读取同步索引");
+  const text = await response.text();
+  let parsed;
+  try {
+    parsed = JSON.parse(text);
+  } catch {
+    throw new Error("同步索引已损坏，为避免误删便签已停止同步");
+  }
+  if (parsed?.version != null && Number(parsed.version) !== SYNC_INDEX_VERSION) {
+    throw new Error(`同步索引版本不受支持：${parsed.version}`);
+  }
+  return normalizeSyncIndex(parsed);
+}
+
+async function writeSyncIndex(config, value) {
+  const index = finalizeSyncIndex(value);
+  const response = await request(config, syncIndexUrl(config), {
+    method: "PUT",
+    headers: { "Content-Type": "application/json; charset=utf-8" },
+    body: JSON.stringify(index, null, 2)
+  });
+  await ensureText(response, "保存同步索引");
+  return index;
+}
+
+function syncDecision(baseHash, localHash, remoteHash, localUpdatedAt, remoteUpdatedAt) {
+  if (localHash === remoteHash) return "same";
+  const hasBase = Boolean(baseHash);
+  const localChanged = hasBase
+    ? localHash !== baseHash
+    : localHash !== DELETED_SYNC_HASH;
+  const remoteChanged = hasBase
+    ? remoteHash !== baseHash
+    : remoteHash !== DELETED_SYNC_HASH;
+  if (localChanged !== remoteChanged) {
+    return localChanged ? "local" : "remote";
+  }
+  if (localChanged && remoteChanged) {
+    if (localHash === DELETED_SYNC_HASH) return "local";
+    if (remoteHash === DELETED_SYNC_HASH) return "local";
+  }
+  if (
+    localHash !== DELETED_SYNC_HASH &&
+    remoteHash !== DELETED_SYNC_HASH &&
+    Number(localUpdatedAt) !== Number(remoteUpdatedAt)
+  ) {
+    return Number(localUpdatedAt) > Number(remoteUpdatedAt) ? "local" : "remote";
+  }
+  return String(localHash || "").localeCompare(String(remoteHash || "")) >= 0
+    ? "local"
+    : "remote";
 }
 
 function deduplicateNotesByKey(notes, keyFor) {
@@ -334,6 +476,7 @@ function parseNoteFile(content, fallbackId, options = {}) {
       pinned: values.get("pinned") === "true",
       trashed: values.get("trashed") === "true",
       folderId: values.get("folder-id") || null,
+      tags: decodeBase64Url(values.get("tags")),
       attachments: [],
       remoteFileName: fileName
     };
@@ -371,6 +514,9 @@ function parseNoteFile(content, fallbackId, options = {}) {
       pinned: values.get("pinned") === "true",
       trashed: values.get("trashed") === "true",
       folderId: unquote(values.get("folderId") || "null"),
+      tags: values.get("tagsBase64")
+        ? Buffer.from(values.get("tagsBase64"), "base64").toString("utf8")
+        : "",
       attachments: [],
       remoteFileName: fileName
     };
@@ -481,6 +627,7 @@ async function listRemoteFiles(config) {
       }
       const relativePath = relativeRemotePath(config.rootUrl, targetUrl);
       if (relativePath == null) continue;
+      if (relativePath === SYNC_INDEX_FILE) continue;
       const isDirectory = targetUrl.pathname.endsWith("/") ||
         /<(?:[A-Za-z0-9_-]+:)?collection(?:\s[^>]*)?>/i.test(block);
       if (isDirectory) {
@@ -573,34 +720,75 @@ async function testConnection(input) {
   };
 }
 
-async function syncNotes(input, localNotes, previousStates = {}) {
+async function syncNotes(input, localNotes, previousStates = {}, previousIndex = null) {
   const config = normalizeConfig(input);
   await ensureDirectory(config);
   const files = await listRemoteFiles(config);
+  const baseIndex = normalizeSyncIndex(previousIndex);
+  const remoteIndex = await readSyncIndex(config);
+  const remoteFilesByName = new Map(files.map((file) => [file.fileName, file]));
+
   const localById = new Map();
   for (const sourceNote of localNotes || []) {
-    const fileName = sourceNote.remoteFileName ||
-      defaultNoteFileName(sourceNote.id);
+    const fileName = sourceNote.remoteFileName || defaultNoteFileName(sourceNote.id);
     const note = {
       ...sourceNote,
       id: normalizedNoteId(sourceNote.id, fileName)
     };
     const existing = localById.get(note.id);
     if (!existing || Number(note.updatedAt) >= Number(existing.updatedAt)) {
-      if (existing) note.remoteFileName ||= existing.remoteFileName;
+      if (existing && !note.remoteFileName) note.remoteFileName = existing.remoteFileName;
       localById.set(note.id, note);
     }
   }
   const normalizedLocalNotes = deduplicateLocalNotes([...localById.values()]);
+  const localSnapshotById = new Map(
+    normalizedLocalNotes.map((note) => [String(note.id), note])
+  );
+  if (Object.keys(baseIndex.notes).length === 0) {
+    for (const [fileName, state] of Object.entries(previousStates || {})) {
+      const note = normalizedLocalNotes.find((candidate) =>
+        candidate.remoteFileName === fileName
+      );
+      if (!note) continue;
+      const unchanged = state?.syncedContentHash
+        ? state.syncedContentHash === noteSyncContentHash(note)
+        : Number(state?.localUpdatedAt) === Number(note.updatedAt);
+      if (!unchanged) continue;
+      baseIndex.notes[String(note.id)] = {
+        id: String(note.id),
+        fileName,
+        fingerprint: state?.syncedContentHash ? String(state?.fingerprint || "") : "",
+        contentHash: noteSyncContentHash(note),
+        versionHash: noteSyncVersionHash(note),
+        updatedAt: Number(state?.remoteUpdatedAt) || Number(note.updatedAt),
+        deleted: false,
+        deletedAt: 0
+      };
+    }
+  }
   const activeLocalNotes = normalizedLocalNotes.filter((note) => !note.trashed);
+  if (
+    baseIndex.revision &&
+    baseIndex.notes &&
+    Object.keys(baseIndex.notes).length > 0 &&
+    remoteIndex.notes &&
+    Object.keys(remoteIndex.notes).length === 0 &&
+    files.length === 0 &&
+    activeLocalNotes.length > 0
+  ) {
+    throw new Error(
+      "同步已暂停：远端目录为空，但本地仍有便签。请检查 WebDAV 地址后重试。"
+    );
+  }
   const localByRemoteName = new Map(
     activeLocalNotes
       .filter((note) => note.remoteFileName)
       .map((note) => [note.remoteFileName, note])
   );
-  const allLocalByRemoteName = new Map(
+  const tombstoneByRemoteName = new Map(
     normalizedLocalNotes
-      .filter((note) => note.remoteFileName)
+      .filter((note) => note.trashed && note.remoteFileName)
       .map((note) => [note.remoteFileName, note])
   );
   const preferredRemoteNameById = new Map(
@@ -608,31 +796,11 @@ async function syncNotes(input, localNotes, previousStates = {}) {
       .filter((note) => note.remoteFileName)
       .map((note) => [String(note.id), note.remoteFileName])
   );
+
   const remoteSnapshots = new Map();
   const duplicateRemoteFiles = new Set();
   const remoteNamesToDelete = new Set();
-  const remoteFilesByName = new Map(
-    files.map((file) => [file.fileName, file])
-  );
-  for (const note of normalizedLocalNotes) {
-    if (
-      note.trashed &&
-      note.remoteFileName &&
-      remoteFilesByName.has(note.remoteFileName)
-    ) {
-      remoteNamesToDelete.add(note.remoteFileName);
-    }
-  }
-  for (const [fileName, state] of Object.entries(previousStates || {})) {
-    const remote = remoteFilesByName.get(fileName);
-    if (
-      remote &&
-      !allLocalByRemoteName.has(fileName) &&
-      state?.fingerprint === remote.fingerprint
-    ) {
-      remoteNamesToDelete.add(fileName);
-    }
-  }
+  const parsedRemoteFileNames = new Set();
   let downloaded = 0;
 
   function snapshotRank(snapshot) {
@@ -642,51 +810,29 @@ async function syncNotes(input, localNotes, previousStates = {}) {
     ) {
       return 2;
     }
-    return snapshot.remoteFileName ===
-      defaultNoteFileName(snapshot.note.id) ? 1 : 0;
+    return snapshot.remoteFileName === defaultNoteFileName(snapshot.note.id) ? 1 : 0;
   }
 
   function keepRemoteSnapshot(snapshot) {
-    const existing = remoteSnapshots.get(String(snapshot.note.id));
+    const id = String(snapshot.note.id);
+    const existing = remoteSnapshots.get(id);
     if (!existing) {
-      remoteSnapshots.set(String(snapshot.note.id), snapshot);
+      remoteSnapshots.set(id, snapshot);
       return;
     }
     const rankDifference = snapshotRank(snapshot) - snapshotRank(existing);
     if (
       rankDifference > 0 ||
-      (
-        rankDifference === 0 &&
-        Number(snapshot.updatedAt) >= Number(existing.updatedAt)
-      )
+      (rankDifference === 0 && Number(snapshot.updatedAt) >= Number(existing.updatedAt))
     ) {
       duplicateRemoteFiles.add(existing.remoteFileName);
-      remoteSnapshots.set(String(snapshot.note.id), snapshot);
+      remoteSnapshots.set(id, snapshot);
     } else {
       duplicateRemoteFiles.add(snapshot.remoteFileName);
     }
   }
 
-  for (const file of files) {
-    if (remoteNamesToDelete.has(file.fileName)) continue;
-    const local = localByRemoteName.get(file.fileName);
-    const state = previousStates?.[file.fileName];
-    if (
-      local &&
-      state?.fingerprint === file.fingerprint &&
-      state.syncedContentHash &&
-      state.syncedContentHash === noteContentHash(local)
-    ) {
-      keepRemoteSnapshot({
-        note: local,
-        updatedAt: Number(state.remoteUpdatedAt) || Number(local.updatedAt),
-        remoteFileName: file.fileName,
-        fingerprint: file.fingerprint,
-        contentHash: state.syncedContentHash
-      });
-      continue;
-    }
-
+  async function readRemoteSnapshot(file, expectedId = "") {
     const response = await request(config, file.url, { method: "GET" });
     await ensureText(response, `下载便签“${file.fileName}”`);
     const fallbackId = /^note-([^/]+)\.md$/i.exec(file.fileName)?.[1]
@@ -695,19 +841,102 @@ async function syncNotes(input, localNotes, previousStates = {}) {
       fileName: file.fileName,
       updatedAt: file.updatedAt
     });
-    if (note) {
+    if (!note) return null;
+    if (expectedId) note.id = expectedId;
+    return {
+      note,
+      updatedAt: Number(note.updatedAt) || file.updatedAt,
+      remoteFileName: file.fileName,
+      fingerprint: file.fingerprint,
+      contentHash: noteSyncContentHash(note),
+      versionHash: noteSyncVersionHash(note)
+    };
+  }
+
+  const indexedFileNames = new Set();
+  for (const entry of Object.values(remoteIndex.notes)) {
+    if (entry.deleted) continue;
+    const file = remoteFilesByName.get(entry.fileName);
+    if (!file) continue;
+    indexedFileNames.add(file.fileName);
+    const local = localByRemoteName.get(file.fileName) ||
+      localSnapshotById.get(String(entry.id));
+    if (
+      local &&
+      !local.trashed &&
+      entry.fingerprint &&
+      entry.fingerprint === file.fingerprint &&
+      entry.versionHash === noteSyncVersionHash(local)
+    ) {
       keepRemoteSnapshot({
-        note,
-        updatedAt: Number(note.updatedAt) || file.updatedAt,
+        note: { ...local, id: entry.id, remoteFileName: file.fileName },
+        updatedAt: Number(entry.updatedAt) || Number(local.updatedAt),
         remoteFileName: file.fileName,
         fingerprint: file.fingerprint,
-        contentHash: noteContentHash(note)
+        contentHash: entry.contentHash || noteSyncContentHash(local),
+        versionHash: entry.versionHash
       });
+    } else {
+      const snapshot = await readRemoteSnapshot(file, entry.id);
+      if (snapshot) keepRemoteSnapshot(snapshot);
       downloaded++;
+      await waitForRequestSpacing();
     }
+  }
+
+  if (Object.keys(remoteIndex.notes).length === 0) {
+    for (const entry of Object.values(baseIndex.notes)) {
+      if (entry.deleted || indexedFileNames.has(entry.fileName)) continue;
+      const file = remoteFilesByName.get(entry.fileName);
+      if (!file) continue;
+      indexedFileNames.add(file.fileName);
+      if (tombstoneByRemoteName.has(file.fileName)) {
+        remoteNamesToDelete.add(file.fileName);
+        continue;
+      }
+      const local = localByRemoteName.get(file.fileName) ||
+        localSnapshotById.get(String(entry.id));
+      if (
+        local &&
+        !local.trashed &&
+        entry.fingerprint &&
+        entry.fingerprint === file.fingerprint &&
+        entry.versionHash === noteSyncVersionHash(local)
+      ) {
+        keepRemoteSnapshot({
+          note: { ...local, id: entry.id, remoteFileName: file.fileName },
+          updatedAt: Number(entry.updatedAt) || Number(local.updatedAt),
+          remoteFileName: file.fileName,
+          fingerprint: file.fingerprint,
+          contentHash: entry.contentHash || noteSyncContentHash(local),
+          versionHash: entry.versionHash
+        });
+      } else {
+        const snapshot = await readRemoteSnapshot(file, entry.id);
+        if (snapshot) keepRemoteSnapshot(snapshot);
+        downloaded++;
+        await waitForRequestSpacing();
+      }
+    }
+  }
+
+  for (const file of files) {
+    if (indexedFileNames.has(file.fileName)) continue;
+    const localTombstone = tombstoneByRemoteName.get(file.fileName);
+    if (localTombstone) {
+      remoteNamesToDelete.add(file.fileName);
+      continue;
+    }
+    const snapshot = await readRemoteSnapshot(file);
+    if (snapshot) {
+      keepRemoteSnapshot(snapshot);
+      parsedRemoteFileNames.add(file.fileName);
+    }
+    downloaded++;
     await waitForRequestSpacing();
   }
 
+  const supersededRemoteIds = new Set();
   const remoteByContent = new Map();
   for (const snapshot of [...remoteSnapshots.values()]) {
     const contentHash = noteSyncContentHash(snapshot.note);
@@ -718,11 +947,9 @@ async function syncNotes(input, localNotes, previousStates = {}) {
       continue;
     }
     const existingPreferred =
-      preferredRemoteNameById.get(String(existing.note.id)) ===
-      existing.remoteFileName;
+      preferredRemoteNameById.get(String(existing.note.id)) === existing.remoteFileName;
     const snapshotPreferred =
-      preferredRemoteNameById.get(String(snapshot.note.id)) ===
-      snapshot.remoteFileName;
+      preferredRemoteNameById.get(String(snapshot.note.id)) === snapshot.remoteFileName;
     const keepSnapshot =
       (snapshotPreferred && !existingPreferred) ||
       (
@@ -731,10 +958,12 @@ async function syncNotes(input, localNotes, previousStates = {}) {
       );
     if (keepSnapshot) {
       duplicateRemoteFiles.add(existing.remoteFileName);
+      supersededRemoteIds.add(String(existing.note.id));
       remoteSnapshots.delete(String(existing.note.id));
       remoteByContent.set(contentHash, snapshot);
     } else {
       duplicateRemoteFiles.add(snapshot.remoteFileName);
+      supersededRemoteIds.add(String(snapshot.note.id));
       remoteSnapshots.delete(String(snapshot.note.id));
     }
   }
@@ -747,144 +976,274 @@ async function syncNotes(input, localNotes, previousStates = {}) {
     if (!remote || String(remote.note.id) === String(note.id)) continue;
     if (Number(note.updatedAt) > Number(remote.updatedAt)) {
       remoteSnapshots.delete(String(remote.note.id));
+      supersededRemoteIds.add(String(remote.note.id));
       remoteByContent.set(contentHash, {
         ...remote,
-        note,
+        note: { ...note, remoteFileName: remote.remoteFileName },
         updatedAt: Number(note.updatedAt),
-        contentHash: noteContentHash(note)
+        versionHash: noteSyncVersionHash(note)
       });
       note.remoteFileName = remote.remoteFileName;
       duplicateRemoteFiles.delete(remote.remoteFileName);
     } else {
       supersededLocalIds.add(String(note.id));
-      if (note.remoteFileName) {
-        supersededLocalFileNames.add(note.remoteFileName);
-      }
+      if (note.remoteFileName) supersededLocalFileNames.add(note.remoteFileName);
     }
   }
 
-  const remoteDeletedLocalNotes = new Map();
-  for (const note of activeLocalNotes) {
-    if (supersededLocalIds.has(String(note.id))) continue;
-    const fileName = note.remoteFileName;
-    if (!fileName || remoteFilesByName.has(fileName)) continue;
-    const state = previousStates?.[fileName];
-    if (!state) continue;
-    const localUnchanged = state.syncedContentHash
-      ? state.syncedContentHash === noteContentHash(note)
-      : Number(state.localUpdatedAt) === Number(note.updatedAt);
-    if (!localUnchanged) continue;
-    remoteDeletedLocalNotes.set(String(note.id), {
-      ...note,
-      trashed: true,
-      deletedAt: Date.now(),
-      updatedAt: Date.now()
-    });
-  }
-
+  const unionIds = new Set([
+    ...Object.keys(baseIndex.notes),
+    ...Object.keys(remoteIndex.notes),
+    ...remoteSnapshots.keys(),
+    ...supersededRemoteIds,
+    ...normalizedLocalNotes.map((note) => String(note.id)),
+    ...supersededLocalIds
+  ]);
   const mergedById = new Map();
+  const finalIndexNotes = {};
   const notesToUpload = [];
+  let trashedLocal = 0;
+  let deduplicated = 0;
 
-  for (const note of normalizedLocalNotes) {
-    if (supersededLocalIds.has(String(note.id))) continue;
-    const remoteDeleted = remoteDeletedLocalNotes.get(String(note.id));
-    if (remoteDeleted) {
-      mergedById.set(String(note.id), remoteDeleted);
+  for (const id of unionIds) {
+    if (supersededRemoteIds.has(id)) {
+      const old = remoteIndex.notes[id] || baseIndex.notes[id];
+      if (old?.fileName && remoteFilesByName.has(old.fileName)) {
+        duplicateRemoteFiles.add(old.fileName);
+      }
       continue;
     }
-    if (note.trashed) {
-      mergedById.set(String(note.id), note);
+    if (supersededLocalIds.has(id)) continue;
+
+    const localNote = localSnapshotById.get(id) || null;
+    const remoteSnapshot = remoteSnapshots.get(id) || null;
+    const localHash = localNote
+      ? noteSyncVersionHash(localNote)
+      : DELETED_SYNC_HASH;
+    const remoteHash = remoteSnapshot
+      ? noteSyncVersionHash(remoteSnapshot.note)
+      : DELETED_SYNC_HASH;
+    const base = baseIndex.notes[id] || null;
+    const baseHash = base
+      ? (base.deleted ? DELETED_SYNC_HASH : base.versionHash)
+      : "";
+    const decision = syncDecision(
+      baseHash,
+      localHash,
+      remoteHash,
+      Number(localNote?.updatedAt) || 0,
+      Number(remoteSnapshot?.updatedAt) || Number(remoteIndex.notes[id]?.updatedAt) || 0
+    );
+    const oldFileName = remoteSnapshot?.remoteFileName ||
+      remoteIndex.notes[id]?.fileName ||
+      base?.fileName ||
+      localNote?.remoteFileName ||
+      "";
+
+    if (decision === "local") {
+      if (localNote && !localNote.trashed) {
+        const remoteFileName = localNote.remoteFileName ||
+          remoteSnapshot?.remoteFileName ||
+          defaultNoteFileName(id);
+        const note = { ...localNote, remoteFileName };
+        notesToUpload.push(note);
+        mergedById.set(id, note);
+      } else {
+        const deletedAt = Number(localNote?.deletedAt) ||
+          Number(remoteIndex.notes[id]?.deletedAt) ||
+          Date.now();
+        if (localNote) {
+          mergedById.set(id, {
+            ...localNote,
+            trashed: true,
+            deletedAt,
+            updatedAt: deletedAt,
+            remoteFileName: oldFileName
+          });
+        }
+        finalIndexNotes[id] = {
+          id,
+          fileName: oldFileName,
+          fingerprint: "",
+          contentHash: "",
+          versionHash: DELETED_SYNC_HASH,
+          updatedAt: deletedAt,
+          deleted: true,
+          deletedAt
+        };
+        if (oldFileName && remoteFilesByName.has(oldFileName)) {
+          remoteNamesToDelete.add(oldFileName);
+        }
+      }
       continue;
     }
-    const remote = remoteSnapshots.get(String(note.id));
-    if (!remote || Number(note.updatedAt) > Number(remote.updatedAt)) {
-      mergedById.set(String(note.id), note);
-      notesToUpload.push(note);
-    } else {
-      mergedById.set(String(note.id), remote.note);
+
+    if (decision === "remote") {
+      if (remoteSnapshot) {
+        mergedById.set(id, {
+          ...remoteSnapshot.note,
+          remoteFileName: remoteSnapshot.remoteFileName
+        });
+      } else if (localNote && !localNote.trashed) {
+        const note = {
+          ...localNote,
+          trashed: true,
+          deletedAt: Date.now(),
+          updatedAt: Date.now(),
+          remoteFileName: oldFileName
+        };
+        mergedById.set(id, note);
+        trashedLocal++;
+        if (oldFileName) remoteNamesToDelete.add(oldFileName);
+      }
+      continue;
     }
-  }
-  for (const remote of remoteSnapshots.values()) {
-    if (!mergedById.has(String(remote.note.id))) {
-      mergedById.set(String(remote.note.id), remote.note);
+
+    if (localNote) {
+      mergedById.set(id, {
+        ...localNote,
+        remoteFileName: remoteSnapshot?.remoteFileName || localNote.remoteFileName
+      });
+    } else if (remoteSnapshot) {
+      mergedById.set(id, {
+        ...remoteSnapshot.note,
+        remoteFileName: remoteSnapshot.remoteFileName
+      });
     }
   }
 
-  const merged = [...mergedById.values()];
   let uploaded = 0;
-  const nextStates = { ...(previousStates || {}) };
-  for (const note of normalizedLocalNotes) {
-    if (note.trashed && note.remoteFileName) {
-      delete nextStates[note.remoteFileName];
-    }
-  }
-  for (const note of remoteDeletedLocalNotes.values()) {
-    if (note.remoteFileName) delete nextStates[note.remoteFileName];
-  }
-  for (const fileName of supersededLocalFileNames) {
-    delete nextStates[fileName];
-  }
   for (const note of notesToUpload) {
-    const snapshot = remoteSnapshots.get(String(note.id));
-    const remoteFileName = note.remoteFileName ||
-      snapshot?.remoteFileName ||
+    const id = String(note.id);
+    const snapshot = remoteSnapshots.get(id);
+    const oldFileName = snapshot?.remoteFileName || remoteIndex.notes[id]?.fileName || "";
+    const remoteFileName = note.remoteFileName || oldFileName ||
       defaultNoteFileName(note.id);
     note.remoteFileName = remoteFileName;
     await uploadNote(config, note, remoteFileName);
     uploaded++;
-    nextStates[remoteFileName] = {
+    if (oldFileName && oldFileName !== remoteFileName) {
+      remoteNamesToDelete.add(oldFileName);
+    }
+    finalIndexNotes[id] = {
+      id,
+      fileName: remoteFileName,
       fingerprint: "",
-      remoteUpdatedAt: Number(note.updatedAt),
-      localUpdatedAt: Number(note.updatedAt),
-      syncedContentHash: noteContentHash(note)
+      contentHash: noteSyncContentHash(note),
+      versionHash: noteSyncVersionHash(note),
+      updatedAt: Number(note.updatedAt) || Date.now(),
+      deleted: false,
+      deletedAt: 0
     };
     await waitForRequestSpacing();
   }
-  for (const snapshot of remoteSnapshots.values()) {
-    const mergedNote = mergedById.get(String(snapshot.note.id));
-    nextStates[snapshot.remoteFileName] = {
-      fingerprint: snapshot.fingerprint,
-      remoteUpdatedAt: snapshot.updatedAt,
-      localUpdatedAt: Number(mergedNote?.updatedAt) || snapshot.updatedAt,
-      syncedContentHash: noteContentHash(mergedNote || snapshot.note)
+
+  for (const [id, note] of mergedById) {
+    if (finalIndexNotes[id]) continue;
+    if (note.trashed) {
+      const deletedAt = Number(note.deletedAt) || Date.now();
+      finalIndexNotes[id] = {
+        id,
+        fileName: note.remoteFileName || "",
+        fingerprint: "",
+        contentHash: "",
+        versionHash: DELETED_SYNC_HASH,
+        updatedAt: deletedAt,
+        deleted: true,
+        deletedAt
+      };
+      continue;
+    }
+    const snapshot = remoteSnapshots.get(id);
+    const remoteFileName = note.remoteFileName || snapshot?.remoteFileName ||
+      remoteIndex.notes[id]?.fileName || defaultNoteFileName(id);
+    note.remoteFileName = remoteFileName;
+    finalIndexNotes[id] = {
+      id,
+      fileName: remoteFileName,
+      fingerprint: snapshot?.fingerprint || remoteIndex.notes[id]?.fingerprint || "",
+      contentHash: noteSyncContentHash(note),
+      versionHash: noteSyncVersionHash(note),
+      updatedAt: Number(note.updatedAt) || Number(snapshot?.updatedAt) || Date.now(),
+      deleted: false,
+      deletedAt: 0
     };
   }
+
+  for (const id of supersededLocalIds) {
+    const note = localSnapshotById.get(id);
+    if (note?.remoteFileName && remoteFilesByName.has(note.remoteFileName)) {
+      duplicateRemoteFiles.add(note.remoteFileName);
+    }
+  }
+
+  for (const id of unionIds) {
+    if (finalIndexNotes[id] || mergedById.has(id)) continue;
+    const previous = remoteIndex.notes[id] || baseIndex.notes[id];
+    if (!previous?.fileName && !previous?.deleted) continue;
+    const deletedAt = Number(previous.deletedAt) || Date.now();
+    finalIndexNotes[id] = {
+      id,
+      fileName: previous.fileName || "",
+      fingerprint: "",
+      contentHash: "",
+      versionHash: DELETED_SYNC_HASH,
+      updatedAt: deletedAt,
+      deleted: true,
+      deletedAt
+    };
+  }
+
+  const nextIndex = await writeSyncIndex(config, finalIndexNotes);
   const retainedRemoteNames = new Set(
-    [...remoteSnapshots.values()].map((snapshot) => snapshot.remoteFileName)
+    Object.values(finalIndexNotes)
+      .filter((entry) => !entry.deleted && entry.fileName)
+      .map((entry) => entry.fileName)
   );
-  let deduplicated = 0;
   let deletedRemote = 0;
   const namesToDelete = new Set([
-    ...duplicateRemoteFiles,
-    ...remoteNamesToDelete
+    ...remoteNamesToDelete,
+    ...duplicateRemoteFiles
   ]);
   for (const fileName of namesToDelete) {
-    if (retainedRemoteNames.has(fileName)) continue;
+    if (!fileName || retainedRemoteNames.has(fileName)) continue;
     const response = await request(config, new URL(
       encodeRelativeRemotePath(fileName),
       config.rootUrl
     ), { method: "DELETE" });
     if (!response.ok && response.status !== 404) {
-      await ensureText(response, `删除重复便签“${fileName}”`);
+      await ensureText(response, `删除便签“${fileName}”`);
     }
-    delete nextStates[fileName];
-    if (remoteNamesToDelete.has(fileName)) {
-      deletedRemote++;
-    } else {
+    if (duplicateRemoteFiles.has(fileName)) {
       deduplicated++;
+    } else if (!parsedRemoteFileNames.has(fileName)) {
+      deletedRemote++;
     }
     await waitForRequestSpacing();
   }
 
+  const merged = [...mergedById.values()];
+  const nextStates = {};
+  for (const entry of Object.values(nextIndex.notes)) {
+    if (entry.deleted || !entry.fileName) continue;
+    const note = mergedById.get(entry.id);
+    nextStates[entry.fileName] = {
+      fingerprint: entry.fingerprint,
+      remoteUpdatedAt: entry.updatedAt,
+      localUpdatedAt: Number(note?.updatedAt) || entry.updatedAt,
+      syncedContentHash: entry.contentHash
+    };
+  }
   return {
     notes: merged,
     uploaded,
     downloaded,
     deletedRemote,
-    trashedLocal: remoteDeletedLocalNotes.size,
+    trashedLocal,
     deduplicated,
     remoteFiles: files.length,
     states: nextStates,
+    index: nextIndex,
     rootUrl: config.rootUrl.toString(),
     syncedAt: Date.now()
   };
@@ -908,6 +1267,9 @@ module.exports = {
   buildFrontmatter,
   parseNoteFile,
   deduplicateLocalNotes,
+  noteSyncContentHash,
+  noteSyncVersionHash,
+  syncDecision,
   repairOversizedImageCaptionsInNotes,
   stableNoteIdForFileName
 };

@@ -217,7 +217,11 @@ object MarkdownNoteCodec {
             body = body,
             format = NoteFormat.MARKDOWN.name,
             folderId = unquoteYaml(metadata["folderId"]).toLongOrNull(),
-            tags = "",
+            tags = metadata["tagsBase64"]?.takeIf { it.isNotBlank() }?.let {
+                runCatching {
+                    String(Base64.getDecoder().decode(it), Charsets.UTF_8)
+                }.getOrDefault("")
+            }.orEmpty(),
             color = 0xFFF8F4EA,
             pinned = unquoteYaml(metadata["pinned"]).toBoolean(),
             starred = unquoteYaml(metadata["starred"]).toBoolean(),

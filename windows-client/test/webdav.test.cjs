@@ -3,14 +3,23 @@ const http = require("node:http");
 const { test } = require("node:test");
 const {
   deduplicateLocalNotes,
+  noteSyncContentHash,
+  noteSyncVersionHash,
   parseNoteFile,
   repairOversizedImageCaptionsInNotes,
   stableNoteIdForFileName,
+  syncDecision,
   syncNotes
 } = require("../electron/webdav.cjs");
 
 function encodedTitle(value) {
   return Buffer.from(value, "utf8").toString("base64url");
+}
+
+function respondSyncIndex(request, response) {
+  if (request.url !== "/notes/.quyang-sync-index.json") return false;
+  response.writeHead(request.method === "PUT" ? 201 : 404).end();
+  return true;
 }
 
 test("parses the Android quyang-note Markdown format", () => {
@@ -69,6 +78,33 @@ test("uses the same stable numeric ID as Android for external files", () => {
   );
 });
 
+test("uses the same canonical hashes and three-way decisions as Android", () => {
+  const note = {
+    title: "同步测试",
+    bodyMarkdown: "第一行\r\n第二行\n",
+    starred: false,
+    pinned: true,
+    folderId: null,
+    tags: ""
+  };
+
+  assert.equal(
+    noteSyncContentHash(note),
+    "8d2f051ed138da1f97b6d753f7c5145dc2f51c262e33522895e4c4d1dd5ab1b7"
+  );
+  assert.equal(
+    noteSyncVersionHash(note),
+    "ef88b984563c5b4b15c2ca9416382953dcec2e1bcfc6d1e5e67c01d8d180f248"
+  );
+  assert.equal(syncDecision("base", "local", "base", 200, 100), "local");
+  assert.equal(syncDecision("base", "base", "remote", 100, 200), "remote");
+  assert.equal(syncDecision("base", "local", "remote", 100, 200), "remote");
+  assert.equal(
+    syncDecision("base", "__deleted__", "remote", 100, 200),
+    "local"
+  );
+});
+
 test("repairs explosively escaped image captions", () => {
   const notes = [{
     bodyMarkdown: `![screenshot${"\\".repeat(100_000)}](data:image/png;base64,AA==)`
@@ -119,6 +155,7 @@ test("normalizes Windows UUID notes to the same ID used by Android", async () =>
   const fileName = "note-windows-uuid.md";
   const stableId = stableNoteIdForFileName(fileName);
   const server = http.createServer((request, response) => {
+    if (respondSyncIndex(request, response)) return;
     if (request.method === "MKCOL") {
       response.writeHead(405).end();
       return;
@@ -209,6 +246,7 @@ test("downloads matching fingerprints when the stored content hash is missing", 
   const fileName = "2026年12月份亡人事故.md";
   let getCount = 0;
   const server = http.createServer((request, response) => {
+    if (respondSyncIndex(request, response)) return;
     if (request.method === "MKCOL") {
       response.writeHead(405).end();
       return;
@@ -285,7 +323,8 @@ test("downloads matching fingerprints when the stored content hash is missing", 
     await syncNotes(
       { fileUrl: `http://127.0.0.1:${port}/notes/`, username: "u", password: "p" },
       result.notes,
-      result.states
+      result.states,
+      result.index
     );
     assert.equal(getCount, 1);
   } finally {
@@ -298,6 +337,7 @@ test("deleting a local note removes the remote file but keeps a trash record", a
   let deleteCount = 0;
   let getCount = 0;
   const server = http.createServer((request, response) => {
+    if (respondSyncIndex(request, response)) return;
     if (request.method === "MKCOL") {
       response.writeHead(405).end();
       return;
@@ -370,6 +410,7 @@ test("remote deletion moves an unchanged local note to trash without re-uploadin
   const fileName = "Android已删除.md";
   let putCount = 0;
   const server = http.createServer((request, response) => {
+    if (respondSyncIndex(request, response)) return;
     if (request.method === "MKCOL") {
       response.writeHead(405).end();
       return;
@@ -424,9 +465,68 @@ test("remote deletion moves an unchanged local note to trash without re-uploadin
   }
 });
 
+test("pauses instead of deleting local notes when a published cloud index disappears", async () => {
+  let notePutCount = 0;
+  const server = http.createServer((request, response) => {
+    if (respondSyncIndex(request, response)) return;
+    if (request.method === "MKCOL") {
+      response.writeHead(405).end();
+      return;
+    }
+    if (request.method === "PROPFIND") {
+      response.writeHead(207, { "Content-Type": "application/xml; charset=utf-8" }).end(`
+        <d:multistatus xmlns:d="DAV:">
+          <d:response><d:href>/notes/</d:href></d:response>
+        </d:multistatus>
+      `);
+      return;
+    }
+    if (request.method === "PUT") notePutCount++;
+    response.writeHead(201).end();
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  try {
+    const { port } = server.address();
+    await assert.rejects(
+      () => syncNotes(
+        { fileUrl: `http://127.0.0.1:${port}/notes/`, username: "u", password: "p" },
+        [{
+          id: "42",
+          remoteFileName: "测试.md",
+          title: "测试",
+          bodyMarkdown: "正文",
+          updatedAt: 2000,
+          starred: false,
+          pinned: false,
+          trashed: false,
+          folderId: null,
+          tags: ""
+        }],
+        {},
+        {
+          revision: "published",
+          notes: {
+            42: {
+              id: "42",
+              fileName: "测试.md",
+              versionHash: "old",
+              updatedAt: 2000
+            }
+          }
+        }
+      ),
+      /同步已暂停/
+    );
+    assert.equal(notePutCount, 0);
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+  }
+});
+
 test("removes duplicate remote files that represent the same note", async () => {
   let deleteCount = 0;
   const server = http.createServer((request, response) => {
+    if (respondSyncIndex(request, response)) return;
     if (request.method === "MKCOL") {
       response.writeHead(405).end();
       return;
@@ -496,6 +596,7 @@ test("removes duplicate remote files that represent the same note", async () => 
 test("keeps all remote files when titles are identical but IDs differ", async () => {
   let deleteCount = 0;
   const server = http.createServer((request, response) => {
+    if (respondSyncIndex(request, response)) return;
     if (request.method === "MKCOL") {
       response.writeHead(405).end();
       return;
@@ -564,6 +665,7 @@ test("keeps all remote files when titles are identical but IDs differ", async ()
 test("merges different IDs when title and content are identical", async () => {
   let deleteCount = 0;
   const server = http.createServer((request, response) => {
+    if (respondSyncIndex(request, response)) return;
     if (request.method === "MKCOL") {
       response.writeHead(405).end();
       return;
@@ -623,6 +725,7 @@ test("merges different IDs when title and content are identical", async () => {
 test("sync imports Markdown files from the WebDAV root and subdirectories", async () => {
   let getCount = 0;
   const server = http.createServer((request, response) => {
+    if (respondSyncIndex(request, response)) return;
     if (request.method === "MKCOL") {
       response.writeHead(405).end();
       return;
@@ -724,7 +827,8 @@ test("sync imports Markdown files from the WebDAV root and subdirectories", asyn
     const second = await syncNotes(
       { fileUrl: `http://127.0.0.1:${port}/notes/`, username: "u", password: "p" },
       result.notes,
-      result.states
+      result.states,
+      result.index
     );
     assert.equal(second.downloaded, 0);
     assert.equal(getCount, 3);
@@ -737,6 +841,7 @@ test("sync reports Jianguoyun traffic quota exhaustion as a rate limit", async (
   let getCount = 0;
   let putCount = 0;
   const server = http.createServer((request, response) => {
+    if (respondSyncIndex(request, response)) return;
     if (request.method === "MKCOL") {
       response.writeHead(405).end();
       return;
