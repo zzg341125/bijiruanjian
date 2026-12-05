@@ -561,6 +561,65 @@ test("keeps all remote files when titles are identical but IDs differ", async ()
   }
 });
 
+test("merges different IDs when title and content are identical", async () => {
+  let deleteCount = 0;
+  const server = http.createServer((request, response) => {
+    if (request.method === "MKCOL") {
+      response.writeHead(405).end();
+      return;
+    }
+    if (request.method === "PROPFIND") {
+      response.writeHead(207, { "Content-Type": "application/xml; charset=utf-8" }).end(`
+        <d:multistatus xmlns:d="DAV:">
+          <d:response><d:href>/notes/</d:href></d:response>
+          <d:response><d:href>/notes/副本A.md</d:href><d:propstat><d:prop><d:resourcetype/><d:getetag>"a"</d:getetag></d:prop></d:propstat></d:response>
+          <d:response><d:href>/notes/副本B.md</d:href><d:propstat><d:prop><d:resourcetype/><d:getetag>"b"</d:getetag></d:prop></d:propstat></d:response>
+        </d:multistatus>
+      `);
+      return;
+    }
+    if (request.method === "GET") {
+      const id = decodeURIComponent(request.url).includes("副本A") ? "1" : "2";
+      response.writeHead(200, { "Content-Type": "text/markdown" }).end([
+        "<!-- quyang-note",
+        "version=1",
+        `id=${id}`,
+        `title=${encodedTitle("内容相同")}`,
+        "created-at=1000",
+        "updated-at=2000",
+        "trashed=false",
+        "-->",
+        "",
+        "# 内容相同",
+        "",
+        "完全相同的正文"
+      ].join("\n"));
+      return;
+    }
+    if (request.method === "DELETE") {
+      deleteCount++;
+      response.writeHead(204).end();
+      return;
+    }
+    response.writeHead(404).end();
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  try {
+    const { port } = server.address();
+    const result = await syncNotes(
+      { fileUrl: `http://127.0.0.1:${port}/notes/`, username: "u", password: "p" },
+      []
+    );
+
+    assert.equal(result.notes.length, 1);
+    assert.equal(result.notes[0].bodyMarkdown, "完全相同的正文");
+    assert.equal(deleteCount, 1);
+    assert.equal(result.deduplicated, 1);
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+  }
+});
+
 test("sync imports Markdown files from the WebDAV root and subdirectories", async () => {
   let getCount = 0;
   const server = http.createServer((request, response) => {
