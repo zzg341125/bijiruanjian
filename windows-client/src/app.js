@@ -7,6 +7,7 @@ const COLORS = [
   ["靛蓝", "#3f65a8"],
   ["紫藤", "#7a5798"]
 ];
+const { normalizeColorMarkup } = window.QuyangMarkdown;
 
 const state = {
   data: {
@@ -344,6 +345,7 @@ function normalizeNote(note) {
       ? htmlToMarkdown(note.bodyHtml)
       : (note.bodyText || "");
   }
+  note.bodyMarkdown = normalizeColorMarkup(note.bodyMarkdown);
   delete note.bodyHtml;
   note.bodyText = markdownPreview(note.bodyMarkdown);
   note.attachments = note.attachments || [];
@@ -571,7 +573,9 @@ function scheduleSave() {
   const note = currentNote();
   if (!note || note.trashed) return;
   note.title = elements.noteTitle.value;
-  note.bodyMarkdown = htmlToMarkdown(sanitizeEditorHtml(elements.noteEditor.innerHTML));
+  note.bodyMarkdown = normalizeColorMarkup(
+    htmlToMarkdown(sanitizeEditorHtml(elements.noteEditor.innerHTML))
+  );
   note.bodyText = markdownPreview(note.bodyMarkdown);
   note.updatedAt = now();
   markSaving();
@@ -586,7 +590,9 @@ async function flushSave({ triggerSync = true, captureEditor = true } = {}) {
   const note = currentNote();
   if (captureEditor && note && !note.trashed) {
     note.title = elements.noteTitle.value;
-    note.bodyMarkdown = htmlToMarkdown(sanitizeEditorHtml(elements.noteEditor.innerHTML));
+    note.bodyMarkdown = normalizeColorMarkup(
+      htmlToMarkdown(sanitizeEditorHtml(elements.noteEditor.innerHTML))
+    );
     note.bodyText = markdownPreview(note.bodyMarkdown);
   }
   clearTimeout(state.saveTimer);

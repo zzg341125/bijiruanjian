@@ -271,6 +271,23 @@ class EditorMarkupTest {
     }
 
     @Test
+    fun unsupportedBrowserColorsAreRemovedFromPastedMarkup() {
+        val source =
+            "<color:#000000>Nextcloud</color><color:#808080> </color>" +
+                "<color:#000000>URL:</color><color:#808080> </color>" +
+                "<color:#000000>http:/</color><color:#000000>/192</color>" +
+                "<color:#000000>.</color><color:#6400C8>168</color>" +
+                "<color:#000000>.</color><color:#6400C8>100</color>" +
+                "<color:#000000>.</color><color:#6400C8>1</color>" +
+                "<color:#000000>:8088</color>"
+
+        assertEquals(
+            "Nextcloud URL: http://192.168.100.1:8088",
+            DocumentMarkupFormatter.normalizeColors(source),
+        )
+    }
+
+    @Test
     fun visualEditorHidesFormattingMarkupAndKeepsStyles() {
         val source =
             "# 标题\n<center>- [ ] 居中待办</center>\n**重点**正文"

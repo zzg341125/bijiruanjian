@@ -24,6 +24,15 @@ internal object DocumentMarkupFormatter {
     private val todoPrefix = Regex("^-\\s+\\[[ xX]]\\s+")
     private val quotePrefix = Regex("^>\\s+")
     private val colorOpen = Regex("<color:#[0-9A-Fa-f]{6}>")
+    private val supportedColors = setOf(
+        "#4D4A46",
+        "#C34C4C",
+        "#C47B28",
+        "#9A7A20",
+        "#3E7456",
+        "#3F65A8",
+        "#7A5798",
+    )
     private val protectedSyntax = Regex(
         "</?center>|\\*\\*|^#{1,6}\\s+|^>\\s+|^[-*]\\s+(?:\\[[ xX]]\\s+)?",
         setOf(RegexOption.MULTILINE, RegexOption.IGNORE_CASE),
@@ -64,7 +73,7 @@ internal object DocumentMarkupFormatter {
         }
         val plain = StringBuilder()
         val styles = mutableListOf<String?>()
-        val colorStack = mutableListOf<String>()
+        val colorStack = mutableListOf<String?>()
         var cursor = 0
         while (cursor < text.length) {
             val opening = if (text.startsWith("<color:", cursor, ignoreCase = true)) {
@@ -73,10 +82,11 @@ internal object DocumentMarkupFormatter {
                 null
             }
             if (opening != null) {
-                colorStack += "#" + opening.value
+                val color = "#" + opening.value
                     .substringAfter("<color:#")
                     .substringBefore(">")
                     .uppercase()
+                colorStack += color.takeIf { it in supportedColors }
                 cursor = opening.range.last + 1
                 continue
             }
@@ -86,7 +96,11 @@ internal object DocumentMarkupFormatter {
                 continue
             }
             plain.append(text[cursor])
-            styles += if (text[cursor] == '\n') null else colorStack.lastOrNull()
+            styles += if (text[cursor] == '\n') {
+                null
+            } else {
+                colorStack.asReversed().firstOrNull { it != null }
+            }
             cursor++
         }
 
@@ -122,7 +136,7 @@ internal object DocumentMarkupFormatter {
         val plain = StringBuilder()
         val styles = mutableListOf<String?>()
         val originalToPlain = IntArray(text.length + 1)
-        val colorStack = mutableListOf<String>()
+        val colorStack = mutableListOf<String?>()
         var original = 0
         while (original < text.length) {
             originalToPlain[original] = plain.length
@@ -132,10 +146,11 @@ internal object DocumentMarkupFormatter {
                 null
             }
             if (opening != null) {
-                colorStack += "#" + opening.value
+                val color = "#" + opening.value
                     .substringAfter("<color:#")
                     .substringBefore(">")
                     .uppercase()
+                colorStack += color.takeIf { it in supportedColors }
                 while (original <= opening.range.last) {
                     original++
                     originalToPlain[original] = plain.length
@@ -151,7 +166,11 @@ internal object DocumentMarkupFormatter {
                 continue
             }
             plain.append(text[original])
-            styles += if (text[original] == '\n') null else colorStack.lastOrNull()
+            styles += if (text[original] == '\n') {
+                null
+            } else {
+                colorStack.asReversed().firstOrNull { it != null }
+            }
             original++
             originalToPlain[original] = plain.length
         }

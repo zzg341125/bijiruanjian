@@ -13,6 +13,7 @@ const {
   syncNotes,
   uniqueNoteFileName
 } = require("../electron/webdav.cjs");
+const { normalizeColorMarkup } = require("../src/markdown-utils.js");
 
 function encodedTitle(value) {
   return Buffer.from(value, "utf8").toString("base64url");
@@ -145,6 +146,34 @@ test("allocates a unique remote file name when a title is already used", () => {
       new Set(["事故中队垫钱.md"])
     ),
     "事故中队垫钱 (9223372036430622111).md"
+  );
+});
+
+test("strips unsupported browser colors from pasted Markdown", () => {
+  const source = [
+    "<color:#000000>Nextcloud</color><color:#808080> </color>",
+    "<color:#000000>URL:</color><color:#808080> </color>",
+    "<color:#000000>http:/</color><color:#000000>/192</color>",
+    "<color:#000000>.</color><color:#6400C8>168</color>",
+    "<color:#000000>.</color><color:#6400C8>100</color>",
+    "<color:#000000>.</color><color:#6400C8>1</color>",
+    "<color:#000000>:8088</color>"
+  ].join("");
+
+  assert.equal(
+    normalizeColorMarkup(source),
+    "Nextcloud URL: http://192.168.100.1:8088"
+  );
+});
+
+test("keeps supported colors, merges adjacent runs, and flattens nesting", () => {
+  const source =
+    "<color:#C34C4C><color:#3F65A8>蓝</color>红</color>" +
+    "<color:#c34c4c>色</color>";
+
+  assert.equal(
+    normalizeColorMarkup(source),
+    "<color:#3F65A8>蓝</color><color:#C34C4C>红色</color>"
   );
 });
 
